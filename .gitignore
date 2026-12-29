@@ -1,0 +1,16 @@
+.v8-project.json
+.sync/
+*.1CD
+*.1cd
+*.cf
+*.cfe
+*.dt
+.env
+.env.*
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+build/
+dist/

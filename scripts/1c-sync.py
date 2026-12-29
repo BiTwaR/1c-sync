@@ -11,7 +11,7 @@ from fnmatch import fnmatchcase
 from itertools import islice
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import runpy
 import shutil
@@ -22,16 +22,27 @@ from typing import Any, Callable, Iterable
 from unicodedata import normalize
 from xml.etree import ElementTree as ET
 
+try:
+    import sync_catalog as catalog
+except ModuleNotFoundError as error:
+    # Старые установки с одним файлом по-прежнему поддерживают команды обмена по пути.
+    if error.name != "sync_catalog" or Path(__file__).with_name("sync_catalog.py").is_file():
+        raise
+    catalog = None
+
 
 SERVICE_FILE = "ConfigDumpInfo.xml"
 IGNORED_FILES = {SERVICE_FILE, ".DS_Store"}
 CONFIGURATION = "Configuration.xml"
 SUPPORT_FILE = "ParentConfigurations.bin"
 STATE_VERSION = 1
-TOOL_VERSION = "1c-sync/1.1"
+TOOL_VERSION = "1c-sync/1.3"
 
 
-class SyncError(RuntimeError):
+AppError = catalog.CatalogError if catalog else RuntimeError
+
+
+class SyncError(AppError):
     """Ошибка, которую можно показать пользователю без traceback."""
 
 
@@ -40,7 +51,7 @@ def project_root() -> Path:
         for directory in (start, *start.parents):
             if (directory / ".v8-project.json").is_file():
                 return directory
-    raise SyncError("Не найден .v8-project.json в каталоге запуска или рядом со скриптом.")
+    raise SyncError("Не найден .v8-project.json. Откройте меню 1c-sync и укажите папку Git-проекта с XML.")
 
 
 def read_project(root: Path) -> dict[str, Any]:
@@ -49,22 +60,32 @@ def read_project(root: Path) -> dict[str, Any]:
         project = json.loads(project_file.read_text(encoding="utf-8-sig"))
         if not isinstance(project, dict) or not isinstance(project.get("databases"), list):
             raise SyncError(f"Некорректный список databases в {project_file}")
+        if project.get("v8path") is not None and not isinstance(project["v8path"], str):
+            raise SyncError(f"v8path: ожидается строка с путём в {project_file}")
+        seen = set()
         for database in project["databases"]:
             if not isinstance(database, dict) or not isinstance(database.get("id"), str) or not database["id"]:
                 raise SyncError(f"У каждой базы в {project_file} должен быть строковый id.")
+            key = database["id"].casefold()
+            if key in seen:
+                raise SyncError(f"Повторяется id {database['id']!r} в {project_file}. Задайте уникальные id.")
+            seen.add(key)
+            for field in ("type", "path", "configSrc", "v8path", "name", "server", "ref", "user"):
+                if database.get(field) is not None and not isinstance(database[field], str):
+                    raise SyncError(f"{database['id']}.{field}: ожидается строка в {project_file}")
             for field in ("aliases", "branches"):
                 values = database.get(field, [])
                 if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
                     raise SyncError(f"{database['id']}.{field}: ожидается список строк в {project_file}")
         return project
     except FileNotFoundError as error:
-        raise SyncError(f"Не найден файл проекта: {project_file}") from error
+        raise SyncError(f"Не найден файл проекта: {project_file}. Откройте menu и добавьте базу.") from error
     except json.JSONDecodeError as error:
-        raise SyncError(f"Некорректный JSON в {project_file}: {error}") from error
+        raise SyncError(f"Некорректный JSON в {project_file}: {error}. "
+                        "Проверьте запятые, кавычки и пути. В JSON можно использовать прямой слеш /.") from error
 
 
-def resolve_database(root: Path, database_id: str | None) -> dict[str, Any]:
-    project = read_project(root)
+def select_database(root: Path, project: dict[str, Any], database_id: str | None) -> dict[str, Any]:
     databases = project["databases"]
     if not database_id:
         branch = git_branch(root)
@@ -75,7 +96,7 @@ def resolve_database(root: Path, database_id: str | None) -> dict[str, Any]:
             raise SyncError(f"Ветке {branch} соответствуют несколько баз. Укажите id базы.")
         database_id = matches[0]["id"] if matches else project.get("default")
         if not isinstance(database_id, str) or not database_id:
-            raise SyncError("Укажите id базы или настройте branches/default в .v8-project.json.")
+            raise SyncError("Укажите id базы из команды bases или настройте branches/default в .v8-project.json.")
     requested = database_id.casefold()
     matches = [db for db in databases if db.get("id", "").casefold() == requested]
     if not matches:
@@ -86,7 +107,7 @@ def resolve_database(root: Path, database_id: str | None) -> dict[str, Any]:
         raise SyncError(f"Неоднозначное имя базы {database_id!r}. Укажите уникальный id.")
     if matches:
         database = matches[0].copy()
-        database["v8path"] = database.get("v8path") or project.get("v8path")
+        database["v8path"] = database.get("v8path") or project.get("v8path") or profile_option("v8path")
         return database
 
     available = [str(database.get("id", "")) for database in databases]
@@ -94,8 +115,19 @@ def resolve_database(root: Path, database_id: str | None) -> dict[str, Any]:
     raise SyncError(f"База {database_id!r} не найдена в .v8-project.json.{suffix}")
 
 
+def resolve_database(root: Path, database_id: str | None) -> dict[str, Any]:
+    return select_database(root, read_project(root), database_id)
+
+
 def configured_path(root: Path, value: str) -> Path:
-    return (root / Path(value).expanduser()).resolve()
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise SyncError("Укажите непустой путь к файлу или каталогу.")
+    if os.name != "nt" and PureWindowsPath(value).drive:
+        raise SyncError(f"Путь Windows {value!r} недоступен в этой системе. Укажите местный путь.")
+    try:
+        return (root / Path(value).expanduser()).resolve()
+    except RuntimeError as error:
+        raise SyncError(f"Проверьте домашний каталог и ссылки в пути {value!r}.") from error
 
 
 def config_source(root: Path, database: dict[str, Any]) -> Path:
@@ -103,12 +135,14 @@ def config_source(root: Path, database: dict[str, Any]) -> Path:
     if not source:
         raise SyncError(f"Для базы {database.get('id', '?')} не задан configSrc")
     path = configured_path(root, source)
-    if root not in path.parents:
-        raise SyncError("configSrc должен быть подкаталогом проекта.")
+    if root not in path.parents or path.relative_to(root).parts[0].casefold() in {".git", ".sync"}:
+        raise SyncError("configSrc должен быть подкаталогом проекта с Configuration.xml вне .git и .sync.")
     return path
 
 
-def run_git(root: Path, arguments: list[str]) -> str:
+def run_git(root: Path, arguments: list[str], *, allowed: tuple[int, ...] = (0,)) -> str:
+    if not shutil.which("git"):
+        raise SyncError("Не найден Git. Установите Git, проверьте git --version и заново откройте терминал.")
     result = subprocess.run(
         ["git", "-C", str(root), *arguments],
         stdout=subprocess.PIPE,
@@ -117,7 +151,7 @@ def run_git(root: Path, arguments: list[str]) -> str:
     )
     stdout = result.stdout.decode("utf-8", errors="surrogateescape")
     stderr = result.stderr.decode("utf-8", errors="replace").strip()
-    if result.returncode != 0:
+    if result.returncode not in allowed:
         detail = f": {stderr}" if stderr else ""
         raise SyncError(f"Команда git завершилась с ошибкой{detail}")
     return stdout
@@ -128,7 +162,10 @@ def git_branch(root: Path) -> str:
 
 
 def git_head(root: Path) -> str:
-    return run_git(root, ["rev-parse", "--verify", "HEAD^{commit}"]).strip()
+    try:
+        return run_git(root, ["rev-parse", "--verify", "HEAD^{commit}"]).strip()
+    except SyncError as error:
+        raise SyncError(f"Проверьте проект и создайте первый коммит с XML конфигурации. {error}") from error
 
 
 def state_file(root: Path) -> Path:
@@ -160,6 +197,9 @@ def database_state(root: Path, database_id: str) -> dict[str, Any] | None:
 @contextmanager
 def sync_operation(root: Path):
     lock = state_file(root).with_name("operation.lock")
+    if lock.parent.resolve() != lock.parent:
+        raise SyncError("Для состояния нужна локальная папка .sync в проекте. Проверьте путь и ссылки.")
+    exclude_settings(root)
     lock.parent.mkdir(parents=True, exist_ok=True)
     try:
         lock.mkdir()
@@ -187,6 +227,7 @@ def save_database_state(root: Path, database_id: str, value: dict[str, Any]) -> 
         with tempfile.TemporaryDirectory(prefix="state-", dir=directory) as temporary:
             path = Path(temporary) / "state.json"
             path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            path.chmod(0o600)
             os.replace(path, state_file(root))
     finally:
         lock.rmdir()
@@ -203,29 +244,45 @@ def skill_script(name: str, skills_dir: Path | None = None) -> Path:
     candidates = [Path(explicit)] if explicit else []
     skills_root = os.environ.get("CC_1C_SKILLS_DIR")
     if skills_root:
-        candidates.append(Path(skills_root) / relative)
-    for directory in (".config/opencode/skills", ".claude/skills", ".agents/skills"):
+        candidates.append(Path(skills_root).expanduser() / relative)
+    saved = profile_option("skillsDir")
+    if saved:
+        candidates.append(Path(saved) / relative)
+    for directory in (".config/opencode/skills", ".claude/skills", ".agents/skills", ".codex/skills"):
         candidates.append(Path.home() / directory / relative)
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
     searched = ", ".join(str(candidate) for candidate in candidates)
-    raise SyncError(f"Не найден скрипт навыка {name}. Проверены пути: {searched}")
+    raise SyncError(f"Не найден скрипт навыка {name}. Укажите папку cc-1c-skills через --skills-dir "
+                    f"или CC_1C_SKILLS_DIR. Проверены пути: {searched}")
+
+
+def platform_path(root: Path, value: str) -> Path:
+    path = configured_path(root, value)
+    if path.suffix.casefold() == ".app" and path.is_dir():
+        path = path / "Contents" / "MacOS" / "1cv8"
+        if not path.is_file():
+            raise SyncError(f"В пакете не найден {path}. В настройках укажите полный путь к 1cv8.")
+    return path
 
 
 def connection_arguments(database: dict[str, Any], root: Path) -> list[str]:
     arguments: list[str] = []
     if database.get("v8path"):
-        arguments.extend(["-V8Path", str(configured_path(root, database["v8path"]))])
-    kind = database.get("type", "file" if database.get("path") else "server").casefold()
+        arguments.extend(["-V8Path", str(platform_path(root, database["v8path"]))])
+    kind = (database.get("type") or ("file" if database.get("path") else "server")).casefold()
     if kind == "file":
         if not database.get("path"):
             raise SyncError(f"Для файловой базы {database.get('id', '?')} не задан path")
         path = configured_path(root, database["path"])
         if not (path / "1Cv8.1CD").is_file():
-            raise SyncError(f"Не найдена файловая база: {path / '1Cv8.1CD'}")
+            raise SyncError(f"Не найдена файловая база: {path / '1Cv8.1CD'}. "
+                            "В настройках базы укажите каталог, содержащий 1Cv8.1CD.")
         arguments.extend(["-InfoBasePath", str(path)])
     elif kind == "server":
+        if database.get("v8path") and Path(database["v8path"]).stem.casefold() == "ibcmd":
+            raise SyncError("Для серверной базы укажите путь к 1cv8 в настройках платформы.")
         for key, option in (("server", "-InfoBaseServer"), ("ref", "-InfoBaseRef")):
             if not database.get(key):
                 raise SyncError(f"Для серверной базы не задан параметр {key}")
@@ -243,9 +300,11 @@ def run_database_skill(root: Path, database: dict[str, Any], skills_dir: Path | 
                        name: str, arguments: list[str]) -> None:
     command = [sys.executable, str(skill_script(name, skills_dir))]
     command.extend(connection_arguments(database, root))
-    result = subprocess.run(command + arguments, cwd=root, stdout=sys.stderr, check=False)
+    result = subprocess.run(command + arguments, cwd=root, stdout=sys.stderr, check=False,
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     if result.returncode != 0:
-        raise SyncError(f"{name} завершился с кодом {result.returncode}")
+        raise SyncError(f"{name} завершился с кодом {result.returncode}. "
+                        "Проверьте путь v8path, параметры доступа и сообщение платформы выше.")
 
 
 def dump_database(root: Path, database: dict[str, Any], output: Path, skills_dir: Path | None) -> None:
@@ -589,11 +648,7 @@ def print_tree_difference(difference: dict[str, list[str]], *, file=None) -> Non
 
 def target(root: Path, database: dict[str, Any]) -> dict[str, str]:
     source = config_source(root, database).relative_to(root).as_posix()
-    if database.get("path"):
-        infobase = str(configured_path(root, database["path"]))
-    else:
-        infobase = f"{database.get('server', '')}/{database.get('ref', '')}"
-    return {"configSrc": source, "infobase": infobase}
+    return {"configSrc": source, "infobase": address(root, database)}
 
 
 def save_sync_point(root: Path, database_id: str, head: str, branch: str, location: dict[str, str]) -> None:
@@ -1113,7 +1168,7 @@ def status_command(root: Path, database: dict[str, Any], args: argparse.Namespac
     if args.json:
         print_json(result)
         return 0
-    print(f"База: {result['database']}\nВетка: {result['branch']}")
+    print(f"База: {result['database']}  {result['infobase']}\nВетка: {result['branch']}")
     print(f"HEAD: {result['head']} {result['head_subject']}")
     print(f"Последний синхронизированный коммит: {result['base'] or 'нет состояния'}")
     pending = result["pending"]
@@ -1125,6 +1180,14 @@ def status_command(root: Path, database: dict[str, Any], args: argparse.Namespac
         print(f"  {change['status']} {' -> '.join(change['paths'])}")
     for warning in result["warnings"]:
         print(f"Внимание: {warning}")
+    if result["config_dirty"]:
+        print("Проверьте git diff и git status. Сохраните нужные изменения в коммите перед обменом.")
+    elif not result["compatible"]:
+        print(f"Начните со сверки init {result['database']}. При совпадении сохранится исходный коммит.")
+    elif pending:
+        print(f"Далее выполните plan {result['database']}, чтобы увидеть состав загрузки из Git.")
+    elif pending == 0:
+        print(f"Если работали в Конфигураторе, посмотрите изменения через dump {result['database']}.")
     return 0
 
 
@@ -1437,6 +1500,17 @@ def load_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
     differences = compare_trees(base, before)
     if any(differences.values()):
         return load_mismatch(plan, differences, args, after_load=False)
+    if getattr(args, "interactive", False):
+        clean_config_paths(root, plan, head)
+        print_change_plan(plan)
+        if not plan["count"] and plan["head"] == plan["base"]:
+            return 0
+        action = ("Загрузить изменения в основную конфигурацию 1С" if plan["count"]
+                  else "Подтвердить новый коммит в локальном состоянии")
+        if not confirm_exchange(root, database, args, plan, before, action):
+            return 0
+        clean_config_paths(root, plan, head)
+        args.apply = True
     applied = False
     if args.apply:
         if plan["count"]:
@@ -1535,11 +1609,16 @@ def dump_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
         print_tree_difference(differences)
         if not any(differences.values()):
             print("Изменений конфигурации нет.")
-        elif not args.apply:
+        elif not args.apply and not getattr(args, "interactive", False):
             print("Предварительный просмотр. Для переноса файлов укажите --apply.")
     elif args.apply and any(differences.values()):
         print(f"Выгрузка базы {database['id']} → {source}", file=sys.stderr)
         print_tree_difference(differences, file=sys.stderr)
+    if getattr(args, "interactive", False) and any(differences.values()):
+        if not confirm_exchange(root, database, args, plan, exported, "Заменить файлы XML и удалить отсутствующие в 1С"):
+            return 0
+        current = clean_config_paths(root, plan, head)
+        args.apply = True
     applied = args.apply and any(differences.values())
     if applied:
         sys.stdout.flush()
@@ -1553,42 +1632,1198 @@ def dump_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
     return 0
 
 
+def git_project(directory: Path) -> Path:
+    directory = configured_path(Path.cwd(), str(directory))
+    if not directory.is_dir():
+        raise SyncError(f"Папка проекта не найдена: {directory}. Выберите папку с исходниками XML.")
+    try:
+        top = run_git(directory, ["rev-parse", "--show-toplevel"]).rstrip("\r\n")
+    except SyncError as error:
+        raise SyncError(f"Выберите локальный Git-репозиторий с выгрузкой XML. {error}") from error
+    return Path(top).resolve()
+
+
+def local_catalog() -> catalog.Catalog:
+    if catalog is None:
+        raise SyncError("Для общего каталога скопируйте папку scripts целиком, включая sync_catalog.py.")
+    return catalog.Catalog()
+
+
+def profile_option(name: str) -> str | None:
+    return local_catalog().read().get(name) if catalog else None
+
+
+def registered_root(entry: dict[str, Any]) -> Path:
+    """У удалённого проекта не подставлять родительский Git-репозиторий."""
+    path = Path(entry["path"])
+    if not (path / ".git").exists() or git_project(path) != path:
+        raise SyncError(f"Проект @{entry['id']} недоступен: {path}. "
+                        f"Укажите новую папку через projects relink {entry['id']} ПУТЬ.")
+    return path
+
+
+def project_argument(value: str) -> Path:
+    if value.startswith("@") and "/" not in value and "\\" not in value:
+        with local_catalog().edit() as data:
+            record = catalog.lookup(data["projects"], value)
+            root = registered_root(record)
+            catalog.mark_open(record)
+            return root
+    return git_project(Path(value))
+
+
+def valid_destination(root: Path) -> None:
+    if (root / ".v8-project.json").is_file():
+        project_settings(root)
+    elif not any((root / p / CONFIGURATION).is_file() for p in ("src/cf", "src/config", "src", "cf")):
+        print("При первом открытии укажите папку XML и подключите базу в меню.", file=sys.stderr)
+
+
+def register_project(name: str, folder: Path, *, move: bool = False) -> dict[str, Any]:
+    root = git_project(folder)
+    valid_destination(root)
+    profile = local_catalog()
+    with profile.edit() as data:
+        projects = data["projects"]
+        if move:
+            previous = Path(catalog.lookup(projects, name)["path"])
+            if previous != root and previous.is_dir() and (previous / ".v8-project.json").exists():
+                raise SyncError("Старый проект доступен. Для второго проекта выберите другое короткое имя.")
+        record = catalog.register(projects, name, root, move=move)
+        exclude_settings(root)
+    return record
+
+
+def remember_open(root: Path) -> str:
+    """Запоминаем только открытый проект. Выбор базы принадлежит текущему сеансу."""
+    profile = local_catalog()
+    with profile.edit() as data:
+        entries = data["projects"]
+        entry = catalog.by_path(entries, root)
+        if entry is None:
+            base = re.sub(r"[^\w.-]", "-", root.name).strip("-.") or "project"
+            if base.isdecimal():
+                base = "project-" + base
+            name = base
+            index = 2
+            while any(catalog.key(e["id"]) == catalog.key(name) for e in entries):
+                name = f"{base}-{index}"
+                index += 1
+            entry = catalog.register(entries, name, root)
+            exclude_settings(root)
+        catalog.mark_open(entry)
+        return entry["id"]
+
+
+def project_summaries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    result = []
+    for record in catalog.recent(data):
+        row = {key: record.get(key) for key in ("id", "path", "lastOpened")}
+        try:
+            root = registered_root(record)
+            row["count"] = len(project_settings(root)["databases"])
+            row["branch"] = git_branch(root)
+        except (AppError, OSError, UnicodeError) as error:
+            row["error"] = str(error)
+        result.append(row)
+    return result
+
+
+def display_projects(entries: list[dict[str, Any]]) -> None:
+    print("\nМои проекты")
+    if not entries:
+        print("  Укажите папку Git-проекта или найдите проекты с уже настроенными базами.")
+    for number, item in enumerate(entries, 1):
+        info = item.get("error")
+        if not info:
+            date = item.get("lastOpened")
+            stamp = datetime.fromisoformat(date).astimezone().strftime("%d.%m.%Y %H:%M") if date else "ещё не открывали"
+            info = f"баз: {item['count']}  |  {item['branch']}  |  {stamp}"
+        print(f"  {number}. @{item['id']}   {info}\n     {item['path']}")
+
+
+def scan_projects(directory: Path) -> list[dict[str, Any]]:
+    data = local_catalog().read()
+    rows = []
+    for root in catalog.discover(directory):
+        if not (root / ".git").exists():
+            continue
+        try:
+            if git_project(root) != root:
+                continue
+            count = len(project_settings(root)["databases"])
+            saved = catalog.by_path(data["projects"], root)
+            rows.append({"path": str(root), "count": count, "id": saved["id"] if saved else None})
+        except (AppError, OSError, UnicodeError) as error:
+            rows.append({"path": str(root), "error": str(error)})
+    return rows
+
+
+def database_search(query: str) -> dict[str, Any]:
+    """Адреса всегда читаем из исходного проекта. Кэш реквизитов не создаётся."""
+    hits, problems = [], []
+    needle = catalog.key(query.strip()).replace("\\", "/")
+    for record in catalog.recent(local_catalog().read()):
+        try:
+            root = registered_root(record)
+            project = project_settings(root)
+            for db in project["databases"]:
+                try:
+                    location = address(root, db)
+                except (SyncError, OSError) as error:
+                    problems.append({"project": record["id"], "error": f"{db['id']}: {error}"})
+                    continue
+                fields = [record["id"], db["id"], db.get("name") or "", location, db.get("path") or "",
+                          *db.get("aliases", [])]
+                if any(needle in catalog.key(value).replace("\\", "/") for value in fields):
+                    hits.append({"project": record["id"], "projectPath": str(root), "id": db["id"],
+                                 "name": db.get("name") or db["id"],
+                                 "infobase": location, "configSrc": db.get("configSrc")})
+        except (AppError, OSError, UnicodeError) as error:
+            problems.append({"project": record["id"], "error": str(error)})
+    return {"databases": hits, "problems": problems}
+
+
+def print_matches(result: dict[str, Any]) -> None:
+    for problem in result["problems"]:
+        print(f"Проверьте @{problem['project']}: {problem['error']}", file=sys.stderr)
+    for index, item in enumerate(result["databases"], 1):
+        print(f"  {index}. @{item['project']}  |  {item['name']}  [{item['id']}]")
+        print(f"     {item['infobase']}  |  XML: {item['configSrc'] or '?'}")
+    if not result["databases"]:
+        print("Баз по запросу нет. Проверьте имя, адрес и список подключённых проектов.")
+
+
+def projects_command(args: argparse.Namespace) -> int:
+    store = local_catalog()
+    if args.action == "scan":
+        rows = scan_projects(Path(args.path))
+        if args.json:
+            print_json({"projects": rows})
+        else:
+            for index, row in enumerate(rows, 1):
+                print(f"{index}. {row['path']}  {row.get('error') or row.get('id') or 'доступен для подключения'}")
+            print("Чтобы подключить проект, выполните projects add ИМЯ ПУТЬ или выберите поиск папок в меню.")
+    elif args.action in {"add", "relink"}:
+        entry = register_project(args.alias, Path(args.path), move=args.action == "relink")
+        if args.json:
+            print_json(entry)
+        else:
+            print(f"Сохранён проект @{entry['id']}: {entry['path']}")
+    elif args.action == "remove":
+        with store.edit() as data:
+            entries = data["projects"]
+            entries.remove(catalog.lookup(entries, args.alias))
+        if args.json:
+            print_json({"removed": args.alias})
+        else:
+            print("Ссылка убрана из каталога. Папка проекта и точки сверки сохранены.")
+    else:
+        entries = project_summaries(store.read())
+        if args.json:
+            print_json({"catalog": str(store.path), "projects": entries})
+        else:
+            display_projects(entries)
+            print(f"Локальный каталог: {store.path}")
+    return 0
+
+
+def unquote_path(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def choose_project() -> Path | None:
+    if not shutil.which("git"):
+        raise SyncError("Установите Git и проверьте git --version в новом терминале.")
+    directory = Path.cwd()
+    if any((path / ".v8-project.json").is_file() for path in (directory, *directory.parents)):
+        project = git_project(directory)
+        if (project / ".v8-project.json").is_file():
+            return project
+    print("Для начала нужна папка проекта с XML-выгрузкой, сохранённой в Git.")
+    print("Например, если XML лежит в Мой проект/src/cf, выберите Мой проект.")
+    print(f"Текущая папка: {directory}")
+    while True:
+        answer = input("Путь к проекту [Enter — текущая папка, 0 — выход]: ").strip()
+        if answer in {"*", "!"}:
+            try:
+                if answer == "!":
+                    tools_menu()
+                else:
+                    scan_menu()
+                    if local_catalog().read()["projects"]:
+                        return None
+                continue
+            except CancelSetup:
+                continue
+            except (AppError, OSError, UnicodeError) as error:
+                print(f"Ошибка: {error}", file=sys.stderr)
+                continue
+        if answer == "0":
+            return None
+        try:
+            return git_project(Path(unquote_path(answer)))
+        except (SyncError, OSError) as error:
+            print(f"Ошибка: {error}")
+
+
+def project_settings(root: Path) -> dict[str, Any]:
+    path = root / ".v8-project.json"
+    if path.is_symlink():
+        raise SyncError(f"Для настройки выберите проект с обычным файлом {path}.")
+    return read_project(root) if path.exists() else {"databases": []}
+
+
+def exclude_settings(root: Path) -> None:
+    items = (".v8-project.json", ".sync/")
+    if run_git(root, ["ls-files", "--", items[0], ".sync"]).strip():
+        raise SyncError("Git уже отслеживает .v8-project.json или .sync. Проверьте git ls-files "
+                        "и исключите личные данные из индекса перед сохранением.")
+    ignored = run_git(root, ["check-ignore", "--", *items], allowed=(0, 1)).splitlines()
+    if set(items) <= set(ignored):
+        return
+    # Локальные исключения действуют только в данном клоне и не требуют коммита.
+    excludes = root / run_git(root, ["rev-parse", "--git-path", "info/exclude"]).rstrip("\r\n")
+    excludes.parent.mkdir(parents=True, exist_ok=True)
+    if excludes.is_symlink():
+        raise SyncError(f"Проверьте ссылку {excludes} и добавьте исключения вручную.")
+    rules = [b"/.v8-project.json", b"/.sync/"]
+    existing = excludes.read_bytes().splitlines() if excludes.exists() else []
+    missing = [line for line in rules if line not in existing]
+    if missing:
+        with excludes.open("ab") as stream:
+            stream.write(b"\n" + b"\n".join(missing) + b"\n")
+    ignored = run_git(root, ["check-ignore", "--", *items], allowed=(0, 1)).splitlines()
+    if not set(items) <= set(ignored):
+        raise SyncError("Добавьте /.v8-project.json и /.sync/ в конец .gitignore и повторите настройку.")
+
+
+def save_project(root: Path, previous: dict[str, Any], updated: dict[str, Any]) -> None:
+    path = root / ".v8-project.json"
+    with sync_operation(root):
+        if project_settings(root) != previous:
+            raise SyncError("Настройки изменились в другом окне. Откройте меню заново.")
+        with tempfile.TemporaryDirectory(prefix="project-", dir=root / ".sync") as directory:
+            tmp = Path(directory) / path.name
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.chmod(0o600)
+            os.replace(tmp, path)
+
+
+def address(root: Path, db: dict[str, Any]) -> str:
+    if (db.get("type") or "").casefold() == "server" or not db.get("path"):
+        return f"{db.get('server') or '?'}/{db.get('ref') or '?'}"
+    return str(configured_path(root, db["path"]))
+
+
+def show_database(root: Path, db: dict[str, Any], *, draft: bool = False) -> None:
+    label = "Проверьте параметры базы" if draft else "Активная база"
+    print(f"{label}: {db.get('name') or db['id']}  [{db['id']}]")
+    print(f"Адрес 1С: {address(root, db)}")
+    if db.get("configSrc"):
+        print(f"Исходники XML: {config_source(root, db)}")
+    else:
+        print("Укажите папку XML (configSrc) в настройках базы.")
+    if db.get("v8path"):
+        print(f"Платформа: {db['v8path']}")
+
+
+def list_bases(root: Path, project: dict[str, Any], as_json: bool = False) -> int:
+    entries = []
+    for db in project["databases"]:
+        entry = {key: db.get(key) for key in ("id", "name", "aliases", "branches", "configSrc")}
+        try:
+            entry["infobase"] = address(root, db)
+        except (SyncError, OSError) as error:
+            entry["infobase"] = f"Проверьте путь: {error}"
+        entries.append(entry)
+    if as_json:
+        print_json({"project": str(root), "default": project.get("default"), "databases": entries})
+        return 0
+    print(f"Проект: {root}")
+    for index, entry in enumerate(entries, 1):
+        default = " (по умолчанию)" if entry["id"] == project.get("default") else ""
+        print(f"  {index}. {entry['name'] or entry['id']}  [{entry['id']}]{default}")
+        print(f"     {entry['infobase']}  |  XML: {entry['configSrc'] or 'укажите в настройках'}")
+    if not entries:
+        print("Баз пока нет. Откройте menu и добавьте первую базу.")
+    return 0
+
+
+class CancelSetup(Exception):
+    pass
+
+
+def ask(label: str, default: str = "", *, required: bool = False) -> str:
+    while True:
+        hint = f" [{default}]" if default else ""
+        value = input(f"{label}{hint}: ").strip()
+        if value == ":q":
+            raise CancelSetup
+        if not value:
+            value = default
+        if not required or value:
+            return value
+        print("Заполните поле или введите :q для отмены.")
+
+
+def ask_yes(label: str) -> bool:
+    return ask(label + " (да / Enter — нет)").casefold() in {"да", "yes", "y"}
+
+
+def ask_path(root: Path, label: str, default: str, filename: str) -> str:
+    while True:
+        try:
+            raw = unquote_path(ask(label, default, required=True))
+            path = configured_path(root, raw)
+            if path.name.casefold() == filename.casefold() and path.is_file():
+                path = path.parent
+            if filename == CONFIGURATION:
+                path = config_source(root, {"configSrc": str(path)})
+            if (path / filename).is_file():
+                return path.relative_to(root).as_posix() if root in path.parents else str(path)
+            print(f"Проверьте путь. В выбранной папке нужен файл {filename}: {path}")
+        except (SyncError, OSError) as error:
+            print(f"Ошибка: {error}")
+
+
+def advanced_fields(root: Path, db: dict[str, Any]) -> None:
+    print("Enter сохраняет значение, знак - очищает поле. Пути считаются от папки проекта.")
+    for key, label in (("aliases", "Псевдонимы через запятую"),
+                       ("branches", "Ветки через запятую, например main, feature/*")):
+        values = ask(label, ", ".join(db.get(key, [])))
+        if values == "-":
+            db.pop(key, None)
+        elif values:
+            db[key] = [value.strip() for value in values.split(",") if value.strip()]
+    platform = unquote_path(ask("Путь к 1cv8 или каталогу платформы (пусто — общий путь или автопоиск)",
+                               db.get("v8path") or ""))
+    if platform == "-":
+        db.pop("v8path", None)
+    elif platform:
+        executable = platform_path(root, platform)
+        if not executable.exists():
+            print(f"Путь к платформе пока недоступен: {executable}. Перед сверкой проверьте его в пункте 8.")
+        db["v8path"] = platform
+    user = ask("Пользователь 1С", db.get("user") or "")
+    if user == "-":
+        db.pop("user", None)
+    elif user:
+        db["user"] = user
+    print("Для пароля укажите имя переменной окружения, например TEST_1C_PASSWORD.")
+    if "password" in db:
+        print("Пароль уже настроен. Enter сохранит его.")
+    while True:
+        variable = ask("Имя переменной с паролем (пусто — пропустить)")
+        if variable == "-":
+            db.pop("password", None)
+        elif variable:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", variable):
+                print("Допустимы латинские буквы, цифры и _. Начните с буквы или _.")
+                continue
+            db["password"] = "secret://env/" + variable
+        break
+
+
+def edit_database(root: Path, project: dict[str, Any], active: str | None = None) -> str | None:
+    """Сформировать черновик, не трогая неизвестные поля реестра и состояние других баз."""
+    print("\nНастройка базы. Enter принимает предложенное значение. :q отменяет настройку.")
+    entries = project["databases"].copy()
+    if active:
+        index = next(i for i, db in enumerate(entries) if db["id"] == active)
+        db = entries[index].copy()
+        print(f"Постоянный id: {active}. После смены адреса или XML выполните init.")
+    else:
+        index = len(entries)
+        while True:
+            key = ask("Короткий id для команд, например demo", required=True)
+            if not re.fullmatch(r"[\w][\w.-]*", key) or key == "0":
+                print("Начните с буквы или цифры. Допустимы также _, точка и дефис. 0 — выход.")
+            elif any(key.casefold() in {str(item.get("name", "")).casefold(), item["id"].casefold(),
+                                        *(a.casefold() for a in item.get("aliases", []))} for item in entries):
+                print("Этот id, псевдоним или имя уже используется. Выберите другой id.")
+            else:
+                break
+        db = {"id": key}
+        entries.append(db)
+    entries[index] = db
+    db["name"] = ask("Название базы", db.get("name") or db["id"], required=True)
+    file_base = (db.get("type") or ("file" if db.get("path") else "server")).casefold() == "file"
+    kind = ask("Тип подключения: 1 — файловая база, 2 — серверная", "1" if file_base or not active else "2")
+    while kind not in ("1", "2"):
+        kind = ask("Введите 1 или 2", required=True)
+    if kind == "1":
+        db["type"] = "file"
+        db["path"] = ask_path(root, "Папка файловой базы с 1Cv8.1CD", db.get("path") or "", "1Cv8.1CD")
+        db.pop("server", None)
+        db.pop("ref", None)
+    else:
+        db["type"] = "server"
+        db["server"] = ask("Сервер 1С, например srv01:1541", db.get("server") or "", required=True)
+        db["ref"] = ask("Имя базы на сервере", db.get("ref") or "", required=True)
+        db.pop("path", None)
+    suggested = db.get("configSrc") or next((p for p in ("src/cf", "src/config", "src", "cf")
+                                             if (root / p / CONFIGURATION).is_file()), "")
+    db["configSrc"] = ask_path(root, "Папка XML с Configuration.xml внутри проекта", suggested, CONFIGURATION)
+    if ask_yes("Настроить пользователя, платформу, псевдонимы и ветки"):
+        advanced_fields(root, db)
+    updated = {**project, "databases": entries}
+    if not active and len(entries) == 1 and not project.get("default"):
+        updated["default"] = db["id"]
+    elif project.get("default") != db["id"] and ask_yes("Сделать базой по умолчанию для команд без id"):
+        updated["default"] = db["id"]
+    print(f"\nПроект: {root}")
+    show_database(root, {**db, "v8path": db.get("v8path") or project.get("v8path")}, draft=True)
+    if db.get("aliases"):
+        print("Псевдонимы: " + ", ".join(db["aliases"]))
+    if db.get("branches"):
+        print("Ветки Git: " + ", ".join(db["branches"]))
+    print(f"По умолчанию для команд: {updated.get('default') or 'не задано'}")
+    print("Сохранить параметры в .v8-project.json и локально исключить его и .sync/ из Git?")
+    if not ask_yes("Сохранить"):
+        raise CancelSetup
+    save_project(root, project, updated)
+    print("Параметры сохранены. Для начала проверьте состояние (status).")
+    return db["id"]
+
+
+def pick_database(root: Path, project: dict[str, Any]) -> str | None:
+    list_bases(root, project)
+    while True:
+        answer = input("Номер, id, имя или псевдоним базы [:п — проекты, 0 — выход]: ").strip()
+        if answer.casefold() in {":п", ":p", ":projects"}:
+            return ""
+        if answer == "0":
+            return None
+        if not answer:
+            print("Выберите базу явно. Для добавления базы откройте настройки после выбора.")
+            continue
+        if answer.isdecimal() and len(answer) <= 8 and 1 <= int(answer) <= len(project["databases"]):
+            return project["databases"][int(answer) - 1]["id"]
+        try:
+            return select_database(root, project, answer)["id"]
+        except SyncError as error:
+            print(f"Ошибка: {error}")
+
+
+EXPORTS = {
+    "xml": ("XML — отдельная копия исходников", "db-dump-xml"),
+    "cf": ("CF — основная конфигурация", "db-dump-cf"),
+    "dt": ("DT — вся база вместе с данными", "db-dump-dt"),
+}
+
+
+def tool_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+    items = [{"id": name, "name": label, "skill": skill} for name, (label, skill) in EXPORTS.items()]
+    return items + data["tools"]
+
+
+def print_tools(data: dict[str, Any]) -> None:
+    print("Скрипты для выбранной базы")
+    for number, item in enumerate(tool_entries(data), 1):
+        print(f"  {number}. {item['name']}  [{item['id']}]")
+        if "path" in item:
+            print(f"     {item['path']}")
+
+
+def change_tool(name: str, path: str | None, title: str | None = None) -> None:
+    name = catalog.validate_id(name)
+    if catalog.key(name) in EXPORTS:
+        raise SyncError("Имя встроенной выгрузки занято. Выберите другое имя.")
+    with local_catalog().edit() as data:
+        if path is None:
+            data["tools"].remove(catalog.lookup(data["tools"], name))
+            return
+        script = configured_path(Path.cwd(), path)
+        if script.suffix.casefold() != ".py" or not script.is_file():
+            raise SyncError("Укажите имеющийся файл Python с расширением .py.")
+        entry = catalog.register(data["tools"], name, script)
+        entry["name"] = title or entry.get("name") or script.stem
+
+
+def configure_tools(skills: str | None, platform: str | None) -> dict[str, Any]:
+    store = local_catalog()
+    if skills is not None or platform is not None:
+        with store.edit() as data:
+            for field, raw in (("skillsDir", skills), ("v8path", platform)):
+                if raw is None:
+                    continue
+                if raw == "-":
+                    data.pop(field, None)
+                    continue
+                path = configured_path(Path.cwd(), raw)
+                if field == "skillsDir" and not path.is_dir():
+                    raise SyncError(f"Не найдена папка с навыками: {path}")
+                if field == "v8path" and not platform_path(Path.cwd(), raw).exists():
+                    raise SyncError(f"Не найдена платформа: {path}")
+                data[field] = str(path)
+    data = store.read()
+    return {"catalog": str(store.path), "skillsDir": data.get("skillsDir"), "v8path": data.get("v8path")}
+
+
+def settings_menu() -> None:
+    current = configure_tools(None, None)
+    print(f"Общие настройки на компьютере: {current['catalog']}")
+    print("Enter оставляет значение, знак - включает автоматический поиск. :q — отмена.")
+    skills = unquote_path(ask("Папка с навыками 1С", current["skillsDir"] or ""))
+    platform = unquote_path(ask("Общая платформа 1С", current["v8path"] or ""))
+    if ask_yes("Сохранить общие пути"):
+        configure_tools(skills or None, platform or None)
+        print("Пути сохранены. Индивидуальные настройки платформы в проекте имеют приоритет.")
+
+
+def export_copy(root: Path, database: dict[str, Any], skills: Path | None, kind: str) -> Path:
+    """Каждой выгрузке отводится новый каталог вне исходников и индекса Git."""
+    directory = root / ".sync/exports"
+    if directory.resolve() != directory:
+        raise SyncError("Для выгрузок нужна обычная папка .sync/exports в проекте.")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    tag = re.sub(r"[^\w.-]", "_", database["id"])[:48]
+    prefix = datetime.now().strftime("%Y%m%d-%H%M%S-") + tag + "-"
+    folder = Path(tempfile.mkdtemp(prefix=prefix, dir=directory))
+    try:
+        if kind == "xml":
+            output = folder / "xml"
+            output.mkdir()
+            dump_database(root, database, output, skills)
+            artifact = output / CONFIGURATION
+        else:
+            output = folder / f"export.{kind}"
+            run_database_skill(root, database, skills, EXPORTS[kind][1], ["-OutputFile", str(output)])
+            artifact = output
+        if not artifact.is_file() or not artifact.stat().st_size:
+            raise SyncError(f"Не создана полная выгрузка. Проверьте сообщение 1С и {artifact}.")
+        return output
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def launch_tool(root: Path, db: dict[str, Any], project: dict[str, Any], item: dict[str, Any],
+                skills: Path | None, *, execute: bool, as_json: bool = False, interactive: bool = False) -> int:
+    source = config_source(root, db)
+    location = target(root, db)
+    payload = {"project": str(root), "database": db["id"], "tool": item["id"], **location}
+    script = Path(item["path"]) if "path" in item else None
+    if not as_json:
+        print(f"\nПроект: {root}  |  Ветка: {git_branch(root)}")
+        show_database(root, db)
+        print(f"Задача: {item['name']}")
+        if script:
+            print(f"Запускаемый Python-скрипт: {script}")
+        else:
+            print(f"Результат сохранится в новой папке {root / '.sync/exports'}.")
+    if interactive:
+        phrase = f"да {db['id']}"
+        execute = input(f"Для запуска введите «{phrase}» [Enter — отмена]: ").strip() == phrase
+    if not execute:
+        if as_json:
+            print_json({**payload, "executed": False})
+        else:
+            print("Запуск отменён." if interactive else "Предварительный просмотр. Для запуска укажите --execute.")
+        return 0
+    with sync_operation(root):
+        if read_project(root) != project or resolve_database(root, db["id"]) != db or target(root, db) != location:
+            raise SyncError("Настройки базы изменились. Проверьте адрес и повторите выбор.")
+        if script is not None:
+            current = catalog.lookup(local_catalog().read()["tools"], item["id"])
+            if current != item or not script.is_file() or script.suffix.casefold() != ".py":
+                raise SyncError("Проверьте путь к скрипту в разделе tools и повторите выбор.")
+            environment = {
+                **os.environ, "ONEC_SYNC_PROJECT": str(root), "ONEC_SYNC_DATABASE": db["id"],
+                "ONEC_SYNC_CONFIG_SRC": str(source), "ONEC_SYNC_BRANCH": git_branch(root),
+                "ONEC_SYNC_V8PATH": str(platform_path(root, db["v8path"])) if db.get("v8path") else "",
+                "ONEC_SYNC_SKILLS_DIR": str(skills or os.getenv("CC_1C_SKILLS_DIR") or profile_option("skillsDir") or ""),
+            }
+            result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(script)], cwd=root,
+                                    env=environment, stdout=sys.stderr if as_json else None)
+            if result.returncode:
+                raise SyncError(f"Скрипт {item['id']} завершился с кодом {result.returncode}.")
+        else:
+            output = export_copy(root, db, skills, item["id"])
+            payload["output"] = str(output)
+            if not as_json:
+                print(f"Сохранено: {output}")
+    if as_json:
+        print_json({**payload, "executed": True})
+    elif script is not None:
+        print(f"Готово: {item['name']}.")
+    return 0
+
+
+def tools_menu(root: Path | None = None, database: dict[str, Any] | None = None,
+               project: dict[str, Any] | None = None, skills: Path | None = None) -> None:
+    while True:
+        data = local_catalog().read()
+        items = tool_entries(data)
+        print_tools(data)
+        print(f"Папка для личных скриптов: {local_catalog().directory / 'scripts'}")
+        print("  +  Подключить свой .py    -  Убрать из списка    П  Общие пути    0  Назад")
+        choice = ask("Скрипт или действие")
+        if choice == "0":
+            return
+        if choice == "+":
+            name = ask("Короткое имя скрипта", required=True)
+            file = unquote_path(ask("Путь к доверенному файлу .py", required=True))
+            title = ask("Название для меню", Path(file).stem)
+            if ask_yes(f"Подключить {file} под именем {name}"):
+                change_tool(name, file, title)
+        elif choice == "-":
+            name = ask("Короткое имя подключённого скрипта", required=True)
+            if ask_yes(f"Убрать {name} из меню, сохранив сам файл"):
+                change_tool(name, None)
+        elif choice.casefold() in {"п", "p"}:
+            settings_menu()
+        elif database is None:
+            print("Для запуска откройте проект и выберите базу, затем пункт 10.")
+        else:
+            item = numbered_item(items, choice) or catalog.lookup(items, choice)
+            launch_tool(root, database, project, item, skills, execute=False, interactive=True)
+            return
+
+
+def confirm_exchange(root: Path, database: dict[str, Any], args: argparse.Namespace,
+                     plan: dict[str, Any], preview: dict[str, bytes], effect: str) -> bool:
+    """Применять только просмотренный набор изменений к показанной базе."""
+    print(f"\n{effect}.")
+    show_database(root, database)
+    print(f"Ветка: {plan['branch']}  |  Коммит: {plan['head']}")
+    phrase = f"да {database['id']}"
+    if input(f"Для записи введите «{phrase}» [Enter — отмена]: ").strip() != phrase:
+        print("Запись отменена.")
+        return False
+    print("Повторная проверка перед записью…")
+    if read_project(root) != args.project_snapshot or target(root, database) != {
+            key: plan[key] for key in ("configSrc", "infobase")}:
+        raise SyncError("Настройки изменились. Проверьте проект и заново выберите базу.")
+    state = database_state(root, database["id"])
+    if not state or state["commit"] != plan["base"]:
+        raise SyncError("Точка синхронизации изменилась. Повторите просмотр.")
+    if git_head(root) != plan["head"] or git_branch(root) != plan["branch"]:
+        raise SyncError("Ветка или коммит изменились. Повторите просмотр.")
+    if checked_dump(root, database, args.skills_dir) != preview:
+        raise SyncError("Выгрузка 1С изменилась после просмотра. Проверьте различия и повторите просмотр.")
+    if read_project(root) != args.project_snapshot:
+        raise SyncError("Настройки изменились при проверке. Выберите базу заново.")
+    return True
+
+
+def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any],
+                   parser: argparse.ArgumentParser, command: str, skills: Path | None) -> None:
+    args = parser.parse_args([command, "--", database["id"]])
+    args.skills_dir = skills
+    args.project_snapshot = project
+    args.interactive = True
+    print(f"\n{command} — {TITLES[command]}")
+    if command == "init":
+        print("Сверка прочитает основную конфигурацию 1С и при совпадении запишет локальную точку отсчёта.")
+        if not ask_yes("Начать сверку"):
+            print("Сверка отменена.")
+            return
+    if command in {"load", "dump"}:
+        print("Предварительный просмотр. Платформа выгрузит конфигурацию во временную папку.")
+    operation = sync_operation(root) if command in {"init", "load", "dump"} else nullcontext()
+    with operation:
+        if read_project(root) != project:
+            raise SyncError("Настройки изменились. Заново выберите базу.")
+        result = COMMANDS[command](root, database, args)
+    if result == 1:
+        print("Сохраните обе версии отдельно и сравните файлы. Проверьте адрес базы, ветку и точку сверки.")
+    elif command == "init":
+        print("Далее проверьте состояние (1) и посмотрите план (3).")
+    elif command == "plan":
+        print("Для проверки базы перед загрузкой выберите 4. Для сравнения с правками в 1С выберите 5.")
+
+
+def show_guide(skills: Path | None) -> None:
+    print(GUIDE)
+    print("\nПроверка установки. Подключение к базе для неё не требуется.")
+    print(f"Python {sys.version.split()[0]}   |   Git: {shutil.which('git')}")
+    for name, purpose in (("db-dump-xml", "сверка и просмотр"), ("db-load-git", "анализ удалений"),
+                          ("db-load-xml", "частичная запись"), ("db-dump-cf", "объединение и CF"),
+                          ("db-dump-dt", "выгрузка всей базы в DT")):
+        try:
+            path = skill_script(name, skills)
+            print(f"  {name} ({purpose}) — {path}")
+        except SyncError:
+            print(f"  {name} ({purpose}) — укажите папку навыков: menu --skills-dir «путь»")
+    print("Пункт 10 → П сохраняет общие пути к платформе и скриптам. Пункт 8 — параметры одной базы.")
+    print("11 открывает каталог проектов. Введите Б в каталоге или 12 в проекте для поиска базы по адресу.")
+
+
+def numbered_item(entries: list[Any], value: str) -> Any:
+    if value.isdecimal() and len(value) <= 8 and 1 <= int(value) <= len(entries):
+        return entries[int(value) - 1]
+    return None
+
+
+def connect_project(folder: Path) -> Path:
+    root = git_project(folder)
+    old = catalog.by_path(local_catalog().read()["projects"], root)
+    if old:
+        return registered_root(old)
+    print(f"Проект: {root}")
+    alias = ask("Короткое имя для команд, например helpdesk", required=True)
+    if not ask_yes(f"Сохранить @{alias} и исключить параметры и .sync/ из Git локально"):
+        raise CancelSetup
+    register_project(alias, root)
+    return root
+
+
+def scan_menu() -> Path | None:
+    base = Path(unquote_path(ask("В какой папке искать .v8-project.json", str(Path.cwd()))))
+    found = scan_projects(base)
+    if not found:
+        print("Настроенные Git-проекты не найдены. Укажите путь к проекту, чтобы создать настройки.")
+        return None
+    for index, row in enumerate(found, 1):
+        info = row.get("error") or (f"@{row['id']}" if row.get("id") else f"баз: {row['count']}")
+        print(f"  {index}. {row['path']}  |  {info}")
+    selected = ask("Номера через запятую, * — все доступные, Enter — назад")
+    if not selected:
+        return None
+    choices = found if selected == "*" else [numbered_item(found, value.strip()) for value in selected.split(",")]
+    if not all(choices):
+        raise SyncError("Проверьте номера найденных проектов.")
+    for row in choices:
+        if not row.get("error") and not row.get("id"):
+            connect_project(Path(row["path"]))
+    return None
+
+
+def search_menu() -> tuple[Path, str] | None:
+    text = ask("Имя базы, псевдоним или часть адреса [Enter — все базы]")
+    result = database_search(text)
+    print_matches(result)
+    if not result["databases"]:
+        return None
+    answer = ask("Номер найденной базы [Enter — назад]")
+    if not answer or answer == "0":
+        return None
+    selected = numbered_item(result["databases"], answer)
+    if not selected:
+        raise SyncError("Проверьте номер базы в списке результатов.")
+    project = catalog.lookup(local_catalog().read()["projects"], selected["project"])
+    root = registered_root(project)
+    db = resolve_database(root, selected["id"])
+    if (str(root) != selected["projectPath"] or db["id"] != selected["id"] or address(root, db) != selected["infobase"]
+            or db.get("configSrc") != selected["configSrc"]):
+        raise SyncError("Адрес или папка исходников изменились. Повторите поиск.")
+    return root, db["id"]
+
+
+def project_hub(skills: Path | None) -> tuple[Path, str | None] | None:
+    while True:
+        entries = project_summaries(local_catalog().read())
+        display_projects(entries)
+        print("  +  Подключить проект      С  Найти проекты в папке")
+        print("  Б  Поиск по всем базам    П  Исправить путь     -  Убрать из списка")
+        print("  И  Скрипты и настройки    9  Помощь             0  Выход")
+        choice = ask("Номер, @имя или действие")
+        value = choice.casefold()
+        if value in ("0", "выход", "exit"):
+            return None
+        if not value:
+            print("Выберите проект явно, например 1, либо введите Б для поиска базы.")
+            continue
+        if value == "+":
+            path = unquote_path(ask("Путь к Git-проекту с XML", required=True))
+            return connect_project(Path(path)), None
+        if value in ("с", "c", "scan"):
+            scan_menu()
+        elif value in ("б", "b", "search"):
+            result = search_menu()
+            if result:
+                return result
+        elif value in ("и", "t", "tools"):
+            tools_menu()
+        elif value in ("9", "help", "?"):
+            show_guide(skills)
+        elif value in ("п", "r", "relink", "-"):
+            answer = ask("Номер или @имя проекта", required=True)
+            selected = numbered_item(entries, answer) or catalog.lookup(entries, answer)
+            alias = selected["id"]
+            if value == "-":
+                if ask_yes(f"Убрать только ссылку @{alias} из каталога"):
+                    with local_catalog().edit() as data:
+                        item = catalog.lookup(data["projects"], alias)
+                        if item["path"] != selected["path"]:
+                            raise SyncError("Путь уже изменился. Повторите выбор.")
+                        data["projects"].remove(item)
+            else:
+                print(f"Старый путь: {selected['path']}")
+                path = Path(unquote_path(ask("Новая папка проекта", required=True)))
+                if ask_yes(f"Связать @{alias} с {path}"):
+                    register_project(alias, path, move=True)
+        else:
+            record = numbered_item(entries, choice) or catalog.lookup(entries, choice)
+            return registered_root(record), None
+
+
+def interactive_menu(parser: argparse.ArgumentParser, directory: str | None, skills: Path | None) -> int:
+    print("1c-sync  |  Проекты и базы 1С")
+    store = local_catalog()
+    root = project_argument(directory) if directory else None
+    if root is None and (Path.cwd() / ".v8-project.json").is_file() and len(store.read()["projects"]) < 2:
+        root = git_project(Path.cwd())
+    if root is None and not store.read()["projects"]:
+        print("Первый запуск. Введите путь к проекту, * для поиска папок или ! для настройки скриптов.")
+        root = choose_project()
+        if root is None and not store.read()["projects"]:
+            return 0
+    while True:
+        try:
+            if root is None:
+                selection = project_hub(skills)
+                if selection is None:
+                    return 0
+                root, active = selection
+            else:
+                active = None
+            if not project_menu(parser, root, skills, active):
+                return 0
+        except CancelSetup:
+            print("Настройка отменена.")
+        except (AppError, OSError, UnicodeError) as error:
+            if directory or not store.read()["projects"]:
+                raise
+            print(f"Ошибка: {error}", file=sys.stderr)
+        directory, root = None, None
+
+
+def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | None, active: str | None) -> bool:
+    """Вернуть True для перехода к каталогу, False для завершения сеанса."""
+    project = project_settings(root)
+    alias = None
+    while True:
+        latest = project_settings(root)
+        if latest != project:
+            if project is not None:
+                print("Файл проекта изменился. Проверьте выбор базы.")
+            project, active = latest, None
+        entries = project["databases"]
+        if entries and alias is None:
+            alias = remember_open(root)
+            print(f"Проект @{alias}: {root}")
+        try:
+            if not entries:
+                print("\nСначала добавьте тестовую базу для сверки с исходниками Git.")
+                print("11  Сменить проект    10  Скрипты и настройки")
+                print("1  Добавить базу    9  Порядок работы и проверка установки    0  Выход")
+                choice = input("Выберите пункт: ").strip()
+                if choice == "0":
+                    return False
+                if choice == "9":
+                    show_guide(skills)
+                    continue
+                if choice == "11":
+                    return True
+                if choice == "10":
+                    tools_menu()
+                    continue
+                if choice != "1":
+                    print("Введите 1, 9 или 0.")
+                    continue
+                active = edit_database(root, project)
+                project = read_project(root)
+                continue
+            if active is None:
+                active = entries[0]["id"] if len(entries) == 1 else pick_database(root, project)
+                if not active:
+                    return active == ""
+            database = select_database(root, project, active)
+            print(f"\nПроект @{alias}: {root}  |  Ветка: {git_branch(root)}")
+            try:
+                show_database(root, database)
+                state = database_state(root, active)
+                if not state:
+                    print("Первый обмен. Сначала проверьте состояние (1), затем выполните сверку (2).")
+                elif any(state.get(k) and state[k] != v for k, v in target(root, database).items()):
+                    print("Адрес или папка XML изменились. Проведите новую сверку (2).")
+                else:
+                    print(f"Последняя сверка: {state['commit'][:12]}. Для изменений Git начните с плана (3).")
+            except (AppError, OSError, UnicodeError) as error:
+                print(f"Проверьте настройки базы (8) и локальное состояние. {error}", file=sys.stderr)
+            for number, command in enumerate(COMMANDS, 1):
+                print(f"  {number}  {command:<7} {TITLES[command]}")
+            print("  6  Сменить базу     7  Добавить базу     8  Настроить активную базу")
+            print("  9  Порядок работы    10  Скрипты для базы     11  Сменить проект")
+            print("  12  Поиск по всем базам     0  Выход")
+            choice = input("Номер или команда: ").strip().casefold()
+            if choice in {"0", "выход", "exit"}:
+                return False
+            if choice == "10":
+                tools_menu(root, database, project, skills)
+            elif choice in {"11", "projects"}:
+                return True
+            elif choice in {"12", "search"}:
+                selected = search_menu()
+                if selected:
+                    root, active = selected
+                    alias = remember_open(root)
+                    project = read_project(root)
+                continue
+            elif choice == "6":
+                active = pick_database(root, project)
+                if not active:
+                    return active == ""
+            elif choice in ("7", "8"):
+                active = edit_database(root, project, active if choice == "8" else None)
+                project = read_project(root)
+            elif choice in {"9", "help", "?"}:
+                show_guide(skills)
+            else:
+                command = MENU_NUMBERS.get(choice, choice)
+                if command not in COMMANDS:
+                    print("Введите номер от 0 до 12 или название команды, например plan.")
+                    continue
+                menu_operation(root, database, project, parser, command, skills)
+        except CancelSetup:
+            print("Настройка отменена.")
+        except (AppError, OSError, UnicodeError) as error:
+            print(f"Ошибка: {error}", file=sys.stderr)
+            print("Проверьте выбранную базу (6), её настройки (8) или порядок работы (9).")
+
+
+# Подсказки общие для меню и командной строки.
+COMMANDS = {"status": status_command, "init": init_command, "plan": plan_command,
+            "load": load_command, "dump": dump_command}
+MENU_NUMBERS = {str(index): command for index, command in enumerate(COMMANDS, 1)}
+TITLES = {
+    "menu": "Выбрать проект и базу, открыть меню обмена и общие скрипты.",
+    "bases": "Показать базы проекта и их адреса без подключения к 1С.",
+    "status": "Проверить ветку, последний обмен и локальные правки в Git.",
+    "init": "Сверить 1С, файлы и последний коммит. При совпадении запомнить коммит.",
+    "plan": "Посмотреть изменения Git для загрузки в 1С без обращения к базе.",
+    "load": "Git → Конфигуратор. Сверить базу и показать план загрузки.",
+    "dump": "Конфигуратор → файлы проекта. Показать изменения и удаления.",
+}
+GUIDE = """Первый запуск
+  Выберите Git-проект с XML и тестовую копию базы. Проверьте адрес и каталог XML.
+  status показывает состояние Git. init сверяет три версии и сохраняет точку
+  отсчёта для выбранной базы только при совпадении.
+
+Если правили исходники в Git
+  Сделайте коммит → plan → load. Проверьте файлы, удаления и адрес базы.
+  Запись меняет основную конфигурацию в Конфигураторе. Обновление БД отдельно.
+
+Если правили в Конфигураторе
+  dump покажет, какие файлы будут созданы, заменены или удалены. После записи
+  проверьте git diff и git status, сделайте коммит и снова выполните init.
+
+При расхождении
+  Сверьте адрес, ветку и список файлов. Сохраните обе версии отдельно.
+  Разберите различия и повторите init, когда база, файлы и коммит совпадут.
+  У каждой базы свой исходный коммит. Для смены базы выберите её заново."""
+DETAILS = {
+    "menu": "Выберите проект или найдите базу через Б. 10 — запуск скрипта, 11 — смена проекта.",
+    "bases": "Выберите id из списка для status или откройте menu, чтобы добавить базу.",
+    "status": "Работает без запуска 1С. При первом запуске перейдите к init. Если есть изменения в Git, откройте plan.",
+    "init": "Начните с тестовой копии. При совпадении сохранится .sync/state.json. Далее выполните status и plan.",
+    "plan": "Сравнивает сохранённый коммит с HEAD. Локальные правки в план не входят. Далее проверьте load.",
+    "load": "Сначала выполните plan. Без --apply команда читает базу и показывает состав загрузки. "
+            "С --apply меняет основную конфигурацию и сверяет результат. Обновление БД выполняется отдельно.",
+    "dump": "Без --apply команда читает базу во временную папку. С --apply заменяет файлы проекта и удаляет "
+            "отсутствующие в базе. Проверьте git diff, создайте коммит и повторите init.",
+}
+EXAMPLES = {
+    "menu": "menu --project '@helpdesk'",
+    "bases": "bases --json",
+    "status": 'status demo --project "@helpdesk" --json',
+    "init": 'init demo --dump-dir "Снимок XML"',
+    "plan": "plan demo --json",
+    "load": "load demo",
+    "dump": "dump demo",
+}
+
+
+class RussianParser(argparse.ArgumentParser):
+    def __init__(self, **options):
+        super().__init__(**options, add_help=False, allow_abbrev=False,
+                         formatter_class=argparse.RawDescriptionHelpFormatter)
+        self.add_argument("-h", "--help", action="help", help="показать эту справку")
+        self._positionals.title = "Аргументы"
+        self._optionals.title = "Параметры"
+
+    def format_help(self) -> str:
+        return super().format_help().replace("usage: ", "Запуск: ", 1)
+
+    def error(self, message: str) -> None:
+        message = message.replace("unrecognized arguments:", "неизвестные параметры:")
+        message = message.replace("invalid choice:", "неизвестная команда или значение:")
+        message = message.replace("choose from", "варианты").replace("expected one argument", "укажите значение")
+        message = message.replace("invalid int value:", "ожидается целое число:")
+        self.exit(2, f"Ошибка: {message}\nСправка: {self.prog} --help\n")
+
+
+def examples(command: str) -> str:
+    sample = EXAMPLES[command]
+    return (f"Примеры из папки 1c-sync (замените путь и имя базы своими)\n"
+            f"  macOS и Linux: ./1c-sync {sample}\n"
+            f"  Windows:       .\\1c-sync.cmd {sample}")
+
+
+def add_hub_commands(subparsers: Any, project_help: str) -> None:
+    def section(name: str, summary: str, sample: str) -> argparse.ArgumentParser:
+        sub = subparsers.add_parser(name, help=summary, description=summary,
+                                    epilog=f"Пример: ./1c-sync {sample}\nWindows: .\\1c-sync.cmd {sample}")
+        sub.add_argument("--json", action="store_true", help="получить JSON")
+        return sub
+
+    def action(parent: argparse.ArgumentParser, name: str, title: str) -> argparse.ArgumentParser:
+        child = parent.add_parser(name, description=title, help=title)
+        child.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="получить JSON")
+        return child
+
+    projects = section("projects", "Каталог проектов и восстановление путей.", 'projects add demo "../Учёт"')
+    actions = projects.add_subparsers(dest="action", title="Действия", metavar="ДЕЙСТВИЕ")
+    action(actions, "list", "Показать подключённые проекты, сначала недавние.")
+    for verb, prompt in (("add", "Подключить Git-проект."), ("scan", "Найти проекты в папке без сохранения."),
+                         ("relink", "Исправить путь после переноса."), ("remove", "Забыть только ссылку на проект.")):
+        sub = action(actions, verb, prompt)
+        if verb != "scan":
+            sub.add_argument("alias", metavar="ИМЯ", help="короткое имя, например demo")
+        if verb != "remove":
+            sub.add_argument("path", metavar="ПУТЬ", help="папка проекта или общая папка для поиска")
+
+    search = section("search", "Найти базу во всех сохранённых проектах.", 'search "учёт"')
+    search.add_argument("query", nargs="?", default="", metavar="ТЕКСТ", help="часть имени, псевдонима, пути или адреса")
+    tools = section("tools", "Управлять списком общих скриптов.", 'tools add report "Мои скрипты/Сводка.py"')
+    actions = tools.add_subparsers(dest="action", title="Действия", metavar="ДЕЙСТВИЕ")
+    action(actions, "list", "Показать общий список скриптов.")
+    add = action(actions, "add", "Подключить доверенный Python-скрипт по пути.")
+    add.add_argument("alias", metavar="ИМЯ")
+    add.add_argument("path", metavar="ФАЙЛ")
+    add.add_argument("--name", metavar="НАЗВАНИЕ", help="подпись в меню")
+    remove = action(actions, "remove", "Убрать скрипт из списка, сохранив файл.")
+    remove.add_argument("alias", metavar="ИМЯ")
+    settings = section("settings", "Показать или сохранить общие пути.", 'settings --skills-dir "Навыки 1С"')
+    settings.add_argument("--skills-dir", metavar="ПАПКА", help="общая папка cc-1c-skills, - для сброса")
+    settings.add_argument("--v8path", metavar="ПУТЬ", help="общий путь к платформе, - для сброса")
+    run = section("run", "Открыть задачу для явно заданной базы.", "run cf demo --project '@helpdesk'")
+    run.add_argument("tool", metavar="СКРИПТ", help="имя из tools, например xml, cf или dt")
+    run.add_argument("database", metavar="БАЗА", help="обязательный id, имя или псевдоним базы")
+    run.add_argument("--project", default=argparse.SUPPRESS, metavar="ПУТЬ", help=project_help)
+    run.add_argument("--skills-dir", type=Path, metavar="ПАПКА", help="папка с навыками cc-1c-skills")
+    run.add_argument("--execute", action="store_true", help="выполнить сразу, по умолчанию просмотр")
+
+
+def hub_command(args: argparse.Namespace) -> int:
+    if args.command == "projects":
+        return projects_command(args)
+    if args.command == "search":
+        result = database_search(args.query)
+        if args.json:
+            print_json(result)
+        else:
+            print_matches(result)
+    elif args.command == "tools":
+        if args.action == "add":
+            change_tool(args.alias, args.path, args.name)
+        elif args.action == "remove":
+            change_tool(args.alias, None)
+        data = local_catalog().read()
+        if args.json:
+            print_json({"tools": tool_entries(data)})
+        else:
+            print_tools(data)
+    elif args.command == "settings":
+        options = configure_tools(args.skills_dir, args.v8path)
+        if args.json:
+            print_json(options)
+        else:
+            print(f"Локальный каталог: {options['catalog']}")
+            print(f"Скрипты 1С: {options['skillsDir'] or 'автоматический поиск'}")
+            print(f"Платформа: {options['v8path'] or 'автоматический поиск'}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Синхронизация Git и исходников конфигурации 1С")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    for command in ("init", "status", "plan", "load", "dump"):
-        subparser = subparsers.add_parser(command, help=f"{command} для базы 1С")
-        subparser.add_argument("database", nargs="?", help="id, имя или alias базы из .v8-project.json")
-        subparser.add_argument("--json", action="store_true", help="вывести результат в JSON")
-        if command != "status":
-            subparser.add_argument("--skills-dir", type=Path, help="каталог установленных cc-1c-skills")
+    parser = RussianParser(prog="1c-sync", description="Синхронизация Git и основной конфигурации 1С.\n"
+                           "Запустите без команды, чтобы открыть меню.",
+                           epilog=GUIDE + "\n\n" + examples("menu") +
+                           "\n  Все проекты: 1c-sync projects     Все базы: 1c-sync search"
+                           "\n  Скрипты: 1c-sync tools     Общие пути: 1c-sync settings"
+                           "\n  Подробности по команде: 1c-sync load --help")
+    project_help = "папка Git-проекта с XML или @имя из каталога, например @helpdesk"
+    parser.add_argument("--project", metavar="ПУТЬ", help=project_help)
+    subparsers = parser.add_subparsers(dest="command", title="Команды", metavar="КОМАНДА")
+    add_hub_commands(subparsers, project_help)
+    for command, summary in TITLES.items():
+        sub = subparsers.add_parser(command, help=summary, description=f"{summary}\n{DETAILS[command]}",
+                                    epilog=examples(command))
+        sub.add_argument("--project", metavar="ПУТЬ", default=argparse.SUPPRESS, help=project_help)
+        if command not in {"menu", "bases"}:
+            sub.add_argument("database", nargs="?", metavar="БАЗА",
+                             help="id, псевдоним или имя в кавычках. Без аргумента — ветка, затем default")
+        if command != "menu":
+            sub.add_argument("--json", action="store_true", help="вывести результат в JSON для автоматизации")
+        if command not in {"status", "bases"}:
+            sub.add_argument("--skills-dir", type=Path, metavar="ПУТЬ", help="папка с навыками cc-1c-skills")
+        if command in {"menu", "bases"}:
+            continue
         if command != "init":
-            subparser.add_argument("--rename-threshold", type=int, choices=range(1, 101), metavar="1..100", default=50)
+            sub.add_argument("--rename-threshold", type=int, choices=range(1, 101), metavar="1..100", default=50,
+                             help="минимальный процент сходства для переименования (по умолчанию 50)")
         if command == "init":
-            subparser.add_argument("--dump-dir", type=Path, help="проверить существующую выгрузку без подключения к 1С")
+            sub.add_argument("--dump-dir", type=Path, metavar="ПУТЬ",
+                             help="сверить готовую XML-выгрузку без подключения к 1С")
         if command in {"plan", "load"}:
-            subparser.add_argument("--format", choices=("Hierarchical", "Plain"), default="Hierarchical")
+            sub.add_argument("--format", choices=("Hierarchical", "Plain"), default="Hierarchical",
+                             help="формат XML. Частичная загрузка поддерживает Hierarchical")
         if command == "plan":
-            subparser.add_argument("--list-file", type=Path, help="создать файл для db-load-xml -ListFile")
+            sub.add_argument("--list-file", type=Path, metavar="ФАЙЛ", help="создать новый список для db-load-xml -ListFile")
         if command in {"load", "dump"}:
-            subparser.add_argument("--apply", action="store_true", help="выполнить операцию; по умолчанию предварительный просмотр")
+            effect = "загрузить в Конфигуратор" if command == "load" else "перенести изменения в файлы проекта"
+            sub.add_argument("--apply", action="store_true", help=f"{effect} сразу, без вопроса. По умолчанию просмотр")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     try:
-        root = project_root()
+        if args.command in (None, "menu"):
+            return interactive_menu(parser, args.project, getattr(args, "skills_dir", None))
+        if args.command in {"projects", "search", "tools", "settings"}:
+            local_catalog()
+            return hub_command(args)
+        root = project_argument(args.project) if args.project else project_root()
+        if args.command == "run":
+            local_catalog()
+            project = read_project(root)
+            if not args.database.strip():
+                raise SyncError("Для запуска скрипта укажите базу явно.")
+            database = select_database(root, project, args.database)
+            item = catalog.lookup(tool_entries(local_catalog().read()), args.tool)
+            return launch_tool(root, database, project, item, args.skills_dir,
+                               execute=args.execute, as_json=args.json)
+        if args.command == "bases":
+            return list_bases(root, read_project(root), args.json)
         database = resolve_database(root, args.database)
-        commands = {"init": init_command, "status": status_command, "plan": plan_command,
-                    "load": load_command, "dump": dump_command}
-        operation = sync_operation(root) if args.command == "init" or getattr(args, "apply", False) else nullcontext()
-        with operation:
-            return commands[args.command](root, database, args)
-    except (SyncError, OSError, UnicodeError) as error:
+        writes = args.command == "init" or getattr(args, "apply", False)
+        with sync_operation(root) if writes else nullcontext():
+            if writes and resolve_database(root, args.database) != database:
+                raise SyncError("Настройки изменились. Проверьте выбор базы и повторите команду.")
+            if not args.json and args.command != "status":
+                show_database(root, database)
+            return COMMANDS[args.command](root, database, args)
+    except EOFError:
+        print("\nВвод завершён. Выход из меню.")
+        return 0
+    except KeyboardInterrupt:
+        print("\nОперация прервана. Перед повтором проверьте файлы и состояние Конфигуратора.", file=sys.stderr)
+        return 130
+    except (AppError, OSError, UnicodeError) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
+    # В Windows для перенаправленных потоков Python по умолчанию использует системную кодировку.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
     raise SystemExit(main())

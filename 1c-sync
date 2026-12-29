@@ -1,0 +1,7 @@
+#!/bin/sh
+# Относительные пути пользователя отсчитываются от каталога запуска.
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    echo "Установите Python 3.10 или новее и проверьте python3 --version." >&2
+    exit 2
+fi
+exec python3 -X utf8 "$(dirname "$0")/scripts/1c-sync.py" "$@"

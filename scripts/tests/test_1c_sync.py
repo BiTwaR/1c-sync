@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 SCRIPT = next(path for directory in Path(__file__).resolve().parents
               for path in (directory / "1c-sync.py", directory / "scripts" / "1c-sync.py") if path.is_file())
+sys.path.insert(0, str(SCRIPT.parent))
 sync = runpy.run_path(str(SCRIPT))
 
 
@@ -246,6 +248,12 @@ class GitRepositoryTestCase(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        profile = TemporaryDirectory(prefix="1c-sync-home-")
+        self.addCleanup(profile.cleanup)
+        self.profile = Path(profile.name).resolve()
+        environment = patch.dict(os.environ, ONEC_SYNC_HOME=str(self.profile))
+        environment.start()
+        self.addCleanup(environment.stop)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Sync Test")
         self.git("config", "user.email", "sync@example.test")
@@ -276,9 +284,10 @@ class GitRepositoryTestCase(unittest.TestCase):
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
-    def cli(self, *args, code=0, cwd=None, script=SCRIPT):
+    def cli(self, *args, code=0, cwd=None, script=SCRIPT, answers=()):
         result = subprocess.run([sys.executable, "-B", str(script), *args], cwd=cwd or self.root,
-                                capture_output=True, text=True)
+                                input="".join(answer + "\n" for answer in answers), capture_output=True,
+                                encoding="utf-8", timeout=45)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
 
@@ -289,6 +298,668 @@ class GitRepositoryTestCase(unittest.TestCase):
 
     def save_base(self, commit=None):
         sync["save_database_state"](self.root, "test", {"commit": commit or self.first, "branch": "main"})
+
+
+class CatalogTests(GitRepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store = sync["local_catalog"]()
+        self.empty_cwd = self.profile / "Запуск извне"
+        self.empty_cwd.mkdir()
+
+    def data(self, *args):
+        return json.loads(self.cli(*args, "--json", cwd=self.empty_cwd).stdout)
+
+    def saved(self):
+        return self.store.path.read_text(encoding="utf-8")
+
+    def second_project(self):
+        root = self.profile / "Второй проект"
+        shutil.copytree(self.root, root)
+        data = {"databases": [
+            {"id": "test", "name": "Учёт и склад", "type": "server", "server": "SRV-01:1541",
+             "ref": "Склад_Тест", "user": "private-login", "password": "do-not-export", "configSrc": "src/cf"},
+            {"id": "copy", "aliases": ["макет"], "path": str(self.root / "base"), "configSrc": "src/cf"},
+        ]}
+        (root / ".v8-project.json").write_text(json.dumps(data), encoding="utf-8")
+        return root
+
+    def test_catalog_persists_across_processes_project_override_and_branch_defaults(self):
+        entry = self.data("projects", "add", "Учёт", str(self.root / "src"))
+        self.assertEqual(entry["path"], str(self.root))
+        self.assertEqual(self.data("projects")["projects"][0]["id"], "Учёт")
+        self.assertEqual(self.data("status", "test-alias", "--project", "@УЧЁТ")["database"], "test")
+        self.git("switch", "-qc", "feature/test")
+        self.assertEqual(self.data("--project", "@учёт", "status")["database"], "other")
+        self.assertEqual(len(self.data("bases", "--project", "@Учёт")["databases"]), 2)
+        self.assertNotIn("base2", self.saved())
+        self.assertFalse((self.root / ".sync/state.json").exists())
+        self.assertFalse((self.root / self.store.path.name).exists())
+        if os.name == "posix":
+            self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
+        self.cli("status", "test", "--project", "@typo", code=2)
+        self.cli("projects", "add", "другое", str(self.root), code=2)
+        self.cli("projects", "add", "учёт", str(self.second_project()), code=2)
+        self.assertEqual(len(self.data("projects")["projects"]), 1)
+
+    def test_search_reads_both_projects_and_shows_all_links_without_storing_connections(self):
+        second = self.second_project()
+        self.data("projects", "add", "help", str(self.root))
+        self.data("projects", "add", "erp", str(second))
+        for query in ("УЧЁТ", "склад", "srv-01", "1541/СКЛАД", "ТЕСТ"):
+            hits = self.data("search", query)["databases"]
+            self.assertTrue(any(x["project"] == "erp" and x["id"] == "test" for x in hits))
+        local = self.data("search", str(self.root / "base"))["databases"]
+        self.assertEqual({x["project"] for x in local}, {"erp", "help"})
+        self.assertEqual(self.data("search", "МАКЕТ")["databases"][0]["id"], "copy")
+        self.assertFalse(self.data("search", "do-not-export")["databases"])
+        output = self.cli("search", "").stdout + self.saved() + self.cli("search", "--json").stdout
+        for secret in ("do-not-export", "private-login", "password"):
+            self.assertNotIn(secret, output)
+        settings = second / ".v8-project.json"
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        data["databases"][0]["ref"] = "НоваяСсылка"
+        settings.write_text(json.dumps(data), encoding="utf-8")
+        self.assertTrue(self.data("search", "новаяссылка")["databases"])
+        self.assertFalse(self.data("search", "Склад_Тест")["databases"])
+        settings.write_text("invalid", encoding="utf-8")
+        error = self.data("search", "")
+        self.assertEqual(error["problems"][0]["project"], "erp")
+        self.assertEqual(len(error["databases"]), 2)
+
+    def test_interactive_search_switch_tools_cancel_and_recent_order(self):
+        self.data("projects", "add", "help", str(self.root))
+        self.data("projects", "add", "erp", str(self.second_project()))
+        result = self.cli("menu", cwd=self.empty_cwd, answers=["б", "склад", "1", "status", "10",
+                                                               "cf", "", "11", "@help", "other", "status", "0"])
+        self.assertIn("SRV-01:1541", result.stdout)
+        self.assertIn("base2", result.stdout)
+        self.assertIn("1c-sync", result.stdout)
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertFalse((self.root / ".sync/exports").exists())
+        projects = self.data("projects")["projects"]
+        self.assertEqual([x["id"] for x in projects], ["help", "erp"])
+        self.assertTrue(all(x["lastOpened"] for x in projects))
+        result = self.cli("menu", cwd=self.empty_cwd, answers=["1", "", "0"])
+        self.assertNotIn("HEAD:", result.stdout)
+        self.assertNotIn("other", self.saved())
+        self.assertNotIn("SRV-01", self.saved())
+
+    def test_scan_is_read_only_then_connect_only_selected_projects(self):
+        second = self.second_project()
+        third = self.profile / "Учебный проект"
+        shutil.copytree(second, third)
+        found = self.data("projects", "scan", str(self.profile))["projects"]
+        self.assertEqual({item["path"] for item in found}, {str(second), str(third)})
+        self.assertFalse(self.store.path.exists())
+        self.cli("menu", cwd=self.empty_cwd, answers=["*", str(self.profile), "1", "demo", "да", "0"])
+        registered = self.data("projects")["projects"]
+        self.assertEqual(len(registered), 1)
+        self.assertEqual(registered[0]["id"], "demo")
+        self.assertEqual(registered[0]["path"], found[0]["path"])
+
+    def test_relink_moved_project_keeps_state_and_removal_keeps_data(self):
+        second = self.second_project()
+        self.data("projects", "add", "demo", str(second))
+        self.cli("--project", "@demo", "init", "test", "--dump-dir", self.dump())
+        self.cli("projects", "relink", "demo", str(self.root), code=2)
+        moved = second.rename(self.profile / "Перемещённый проект")
+        self.assertIn("relink", self.cli("status", "test", "--project", "@demo", code=2).stderr)
+        self.assertIn("error", self.data("projects")["projects"][0])
+        self.assertEqual(len(self.data("search")["problems"]), 1)
+        self.data("projects", "relink", "demo", str(moved))
+        status = self.data("status", "test", "--project", "@demo")
+        self.assertEqual(status["base"], self.first)
+        original = (moved / ".sync/state.json").read_bytes()
+        self.data("projects", "remove", "demo")
+        self.assertEqual(self.data("projects")["projects"], [])
+        self.assertEqual((moved / ".sync/state.json").read_bytes(), original)
+        self.assertTrue((moved / ".v8-project.json").is_file())
+        self.assertTrue((moved / "src/cf/Configuration.xml").is_file())
+
+    def test_exclude_local_data_on_connect_and_refuse_tracked_credentials(self):
+        self.write(".gitignore", b"")
+        self.data("projects", "add", "test", str(self.root))
+        self.save_base()
+        self.write(".sync/exports/private/Конфигурация.cf", b"private")
+        self.assertFalse(self.git("status", "--short", "--", ".v8-project.json", ".sync"))
+        self.git("add", "-f", ".v8-project.json")
+        self.cli("projects", "add", "test", str(self.root), code=2)
+        self.assertIn(".v8-project.json", self.git("ls-files", ".v8-project.json"))
+
+    def test_corrupt_or_busy_catalog_is_preserved(self):
+        self.store.path.write_bytes(b"bad")
+        self.assertIn("JSON", self.cli("projects", "add", "demo", str(self.root), code=2).stderr)
+        self.assertEqual(self.store.path.read_bytes(), b"bad")
+        self.store.path.unlink()
+        with self.store.edit() as data:
+            self.cli("projects", "add", "demo", str(self.root), code=2)
+            self.assertEqual(data["projects"], [])
+        self.assertEqual(self.data("projects")["projects"], [])
+
+    def test_settings_are_local_overridden_by_project_and_resettable(self):
+        self.project.pop("v8path")
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        skills = self.profile / "Навыки 1С"
+        platform = self.profile / "Платформа 1С"
+        skills.mkdir()
+        platform.mkdir()
+        self.cli("settings", "--skills-dir", str(skills), "--v8path", str(platform))
+        self.assertEqual(self.data("settings")["skillsDir"], str(skills))
+        self.assertEqual(sync["resolve_database"](self.root, "test")["v8path"], str(platform))
+        self.project["v8path"] = "Платформа проекта"
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        self.assertEqual(sync["resolve_database"](self.root, "test")["v8path"], "Платформа проекта")
+        self.cli("settings", "--v8path", "-", "--skills-dir", "-")
+        self.assertIsNone(self.data("settings")["skillsDir"])
+        self.assertIsNone(self.data("settings")["v8path"])
+
+    def test_custom_script_reuses_active_target_from_cli_and_menu_without_shell(self):
+        self.data("projects", "add", "demo", str(self.root))
+        script = self.profile / "Отчёт 1С & проверка.py"
+        script.write_text("""
+import json
+import os
+from pathlib import Path
+import sys
+assert len(sys.argv) == 1
+assert Path.cwd() == Path(os.environ["ONEC_SYNC_PROJECT"])
+assert Path(os.environ["ONEC_SYNC_CONFIG_SRC"]).is_dir()
+Path("calls.json").write_text(json.dumps([os.environ["ONEC_SYNC_DATABASE"], os.environ["ONEC_SYNC_BRANCH"]]))
+print("Пример")
+""", encoding="utf-8")
+        self.data("tools", "add", "show", str(script), "--name", "Проверка скрипта")
+        self.assertFalse(self.data("run", "show", "other", "--project", "@demo")["executed"])
+        self.assertFalse((self.root / "calls.json").exists())
+        self.cli("run", "show", "--project", "@demo", code=2)
+        result = self.data("run", "show", "test-alias", "--project", "@demo", "--execute")
+        self.assertTrue(result["executed"])
+        calls = self.root / "calls.json"
+        self.assertEqual(json.loads(calls.read_bytes()), ["test", "main"])
+        self.cli("menu", "--project", "@demo", answers=["other", "10", "show", "да test", "0"])
+        self.assertEqual(json.loads(calls.read_bytes()), ["test", "main"])
+        self.cli("menu", "--project", "@demo", answers=["other", "10", "show", "да other", "0"])
+        self.assertEqual(json.loads(calls.read_bytes()), ["other", "main"])
+        self.data("tools", "remove", "show")
+        self.assertTrue(script.is_file())
+        self.cli("run", "show", "test", "--project", "@demo", "--execute", code=2)
+
+    def test_exports_use_distinct_ignored_paths_with_synthetic_1c_only(self):
+        # Даже если на компьютере установлены навыки 1С, здесь запускаются только заглушки.
+        original_env = patch.dict(os.environ)
+        original_env.start()
+        self.addCleanup(original_env.stop)
+        for key in ("CC_1C_SKILLS_DIR", "CC_1C_SKILL_DB_DUMP_CF", "CC_1C_SKILL_DB_DUMP_DT", "CC_1C_SKILL_DB_DUMP_XML"):
+            os.environ.pop(key, None)
+        self.data("projects", "add", "demo", str(self.root))
+        self.write("base/1Cv8.1CD", b"dummy")
+        skills = self.profile / "Навыки 1С"
+        fake = b"""
+from pathlib import Path
+import sys
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+assert Path(args["-InfoBasePath"]) == Path.cwd() / "base"
+assert args["-V8Path"] == str(Path.cwd() / "platform")
+assert "-UpdateDB" not in args
+if "-ConfigDir" in args:
+    assert args["-Mode"] == "Full"
+    output = Path(args["-ConfigDir"]) / "Configuration.xml"
+else:
+    output = Path(args["-OutputFile"])
+output.write_bytes(b"synthetic")
+"""
+        for fmt in ("cf", "dt", "xml"):
+            path = skills / f"db-dump-{fmt}/scripts/db-dump-{fmt}.py"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(fake)
+        self.cli("settings", "--skills-dir", str(skills))
+        output = []
+        for fmt in ("cf", "dt", "xml", "cf"):
+            result = self.data("run", fmt, "test", "--execute", "--project", "@demo")
+            path = Path(result["output"])
+            self.assertIn(self.root / ".sync/exports", path.parents)
+            file = path / "Configuration.xml" if fmt == "xml" else path
+            self.assertEqual(file.read_bytes(), b"synthetic")
+            output.append(path)
+        self.assertEqual(len(set(output)), 4)
+        self.assertFalse(self.git("status", "--short", "--", ".sync", "src/cf"))
+        self.assertFalse((self.root / ".sync/state.json").exists())
+
+    def test_default_profile_paths_on_three_systems_use_isolated_user_directories(self):
+        module = sync["catalog"]
+        home = self.empty_cwd
+        options = {"ONEC_SYNC_HOME": "", "LOCALAPPDATA": str(home / "Local"),
+                   "XDG_CONFIG_HOME": str(home / "Config")}
+        for system, location in (("darwin", home / "Library/Application Support/1c-sync"),
+                                 ("linux", home / "Config/1c-sync"), ("win32", home / "Local/1c-sync")):
+            with self.subTest(system=system), patch.dict(os.environ, options), \
+                    patch.object(sys, "platform", system), patch.object(Path, "home", return_value=home):
+                self.assertEqual(module.profile_directory(), location.resolve())
+                self.assertFalse(location.exists())
+        with patch.dict(os.environ, ONEC_SYNC_HOME="relative"):
+            with self.assertRaises(module.CatalogError):
+                module.profile_directory()
+
+    def test_registration_never_runs_discovered_files_and_script_drift_aborts(self):
+        file = self.root / "script.py"
+        file.write_bytes(b"from pathlib import Path\nPath('unexpected').touch()\n")
+        self.cli("projects", "add", "safe", str(self.root))
+        self.assertNotIn(str(file), self.cli("tools", "--json").stdout)
+        self.cli("tools", "add", "demo", str(file))
+        project = sync["read_project"](self.root)
+        db = sync["select_database"](self.root, project, "test")
+        tool = self.store.read()["tools"][0]
+
+        def change_path(prompt):
+            updated = json.loads(json.dumps(project))
+            updated["databases"][0]["path"] = "другая копия"
+            self.write(".v8-project.json", json.dumps(updated).encode())
+            return "да test"
+
+        with patch("builtins.input", side_effect=change_path), redirect_stdout(io.StringIO()):
+            with self.assertRaises(sync["SyncError"]):
+                sync["launch_tool"](self.root, db, project, tool, None, execute=False, interactive=True)
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertFalse((self.root / ".sync/operation.lock").exists())
+
+    def test_installed_application_and_central_catalog_are_reused_by_both_launchers(self):
+        folder = self.profile / "Программы 1С"
+        folder.mkdir()
+        (folder / "scripts").mkdir()
+        for filename in ("1c-sync", "1c-sync.command", "1c-sync.cmd", "scripts/1c-sync.py", "scripts/sync_catalog.py"):
+            shutil.copy2(SCRIPT.parents[1] / filename, folder / filename)
+        self.cli("projects", "add", "demo", str(self.root))
+        launcher = ["cmd", "/c", str(folder / "1c-sync.cmd")] if os.name == "nt" else ["sh", str(folder / "1c-sync")]
+        for operation, extra in (("projects", []), ("bases", ["--project", "@demo"]),
+                                 ("search", ["other"]), ("status", ["test", "--project", "@demo"])):
+            result = subprocess.run([*launcher, operation, *extra, "--json"], cwd=self.empty_cwd,
+                                    capture_output=True, encoding="utf-8", timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            response = json.loads(result.stdout)
+            self.assertTrue(response)
+            if operation == "status":
+                self.assertEqual(response["database"], "test")
+
+    def test_gitignore_excludes_private_data_and_keeps_source_and_examples(self):
+        self.write(".gitignore", (SCRIPT.parents[1] / ".gitignore").read_bytes())
+        private = ["1c-sync.local.json", "sub/.v8-project.json.bak", ".v8-project.json", ".sync/state.json",
+                   ".sync/exports/a/Configuration.xml", "test.env.local.json", ".env.prod", "base/1Cv8.1CD",
+                   "data/base.1cd", "private.CF", "private.cfe", "dump.DT", "log/test.log", "backup/source.xml",
+                   "archive.zip", "scripts/__pycache__/test.pyc", ".sync-load.txt", "local-data/credentials.txt"]
+        public = ["src/cf/Configuration.xml", "scripts/sync_catalog.py", "docs/demo.json", "README.md"]
+        for file in private + public:
+            self.write(file, b"example")
+        self.git("add", "-A")
+        indexed = self.git("ls-files").splitlines()
+        for item in private:
+            self.assertNotIn(item, indexed)
+        for item in public:
+            self.assertIn(item, indexed)
+
+    def test_profile_override_inside_git_must_be_ignored_and_untracked(self):
+        for folder in (".папка без исключений", ".sync/private"):
+            with self.subTest(folder=folder), patch.dict(os.environ, ONEC_SYNC_HOME=str(self.root / folder)):
+                if folder.startswith(".sync"):
+                    self.cli("settings", "--skills-dir", str(self.empty_cwd))
+                    self.assertTrue((self.root / folder / self.store.path.name).is_file())
+                    self.assertFalse(self.git("status", "--short", "--", folder))
+                else:
+                    self.assertIn("ONEC_SYNC_HOME", self.cli("settings", "--skills-dir", str(self.empty_cwd),
+                                                            code=2).stderr)
+                    self.assertFalse((self.root / folder / self.store.path.name).exists())
+
+    def test_fail_before_platform_if_settings_are_in_index_or_ignored_file_only(self):
+        self.write(".gitignore", b"/.v8-project.json\n/.sync/state.json\n!/.sync/\n")
+        self.write("base/1Cv8.1CD", b"")
+        self.write("fake/db-dump-xml/scripts/db-dump-xml.py", b"""
+from pathlib import Path
+Path('launched').touch()
+raise SystemExit(4)
+""")
+        result = self.cli("init", "test", "--skills-dir", "fake", code=2)
+        self.assertIn(".gitignore", result.stderr)
+        self.assertFalse((self.root / "launched").exists())
+        self.write(".gitignore", b"/.v8-project.json\n/.sync/\n")
+        self.git("add", "-f", ".v8-project.json")
+        self.assertIn("Git", self.cli("init", "test", "--skills-dir", "fake", code=2).stderr)
+        self.assertFalse((self.root / "launched").exists())
+
+    def test_offline_menu_switches_project_and_forgets_last_target_after_restart(self):
+        second = self.second_project()
+        self.data("projects", "add", "first", str(self.root))
+        self.data("projects", "add", "second", str(second))
+        result = self.cli("menu", answers=["@first", "test", "11", "@second", "copy", "status", "0"])
+        self.assertIn("@first", result.stdout)
+        self.assertIn("@second", result.stdout)
+        self.assertIn("copy", result.stdout)
+        self.assertEqual(self.data("projects")["projects"][0]["id"], "second")
+        self.data("status", "test", "--project", "@first")
+        self.assertEqual(self.data("projects")["projects"][0]["id"], "first")
+        result = self.cli("menu", cwd=self.empty_cwd, answers=["0"])
+        self.assertNotIn("HEAD:", result.stdout)
+        self.assertFalse((self.root / ".sync/state.json").is_file())
+        self.assertFalse((second / ".sync/state.json").is_file())
+
+    def test_context_switch_reaches_python_script_from_the_active_project(self):
+        second = self.second_project()
+        self.data("projects", "add", "first", str(self.root))
+        self.data("projects", "add", "second", str(second))
+        script = self.profile / "Контекст.py"
+        script.write_text("""
+from pathlib import Path
+import os
+import sys
+assert len(sys.argv) == 1
+assert all(value != 'do-not-export' for value in os.environ.values())
+Path('selected.txt').write_text(os.environ['ONEC_SYNC_DATABASE'], encoding='utf-8')
+""", encoding="utf-8")
+        self.cli("tools", "add", "ctx", str(script))
+        self.cli("menu", cwd=self.empty_cwd, answers=["@first", "test", "12", "склад", "1",
+                                                       "10", "ctx", "да test", "0"])
+        self.assertFalse((self.root / "selected.txt").exists())
+        self.assertEqual((second / "selected.txt").read_text(encoding="utf-8"), "test")
+        self.assertFalse((second / ".sync/state.json").exists())
+
+    def test_tool_error_and_failed_export_release_locks_and_preserve_sources(self):
+        self.write("base/1Cv8.1CD", b"")
+        self.write("fake/db-dump-cf/scripts/db-dump-cf.py", b"raise SystemExit(16)")
+        self.data("projects", "add", "demo", str(self.root))
+        self.cli("run", "cf", "test", "--project", "@demo", "--skills-dir", "fake", "--execute", code=2)
+        self.assertFalse(list((self.root / ".sync/exports").iterdir()))
+        self.write("fake/use.py", b"raise SystemExit(7)")
+        self.cli("tools", "add", "check", "fake/use.py")
+        result = self.cli("run", "check", "test", "--project", "@demo", "--execute", code=2)
+        self.assertIn("7", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.root / ".sync/operation.lock").exists())
+        self.assertFalse(self.git("status", "--short", "--", "src/cf"))
+
+
+class MenuTests(GitRepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.settings = self.root / ".v8-project.json"
+
+    def test_first_start_add_file_and_server_switch_and_select_by_branch(self):
+        self.settings.unlink()
+        (self.root / ".gitignore").unlink()
+        self.write("Копия базы/1Cv8.1CD", b"")
+        self.git("mv", "src/cf", "src/Моя конфигурация")
+        self.commit("XML with spaces")
+        first = ["1", "demo", "Тестовая копия", "1", '"Копия базы/1Cv8.1CD"',
+                 "src/Моя конфигурация", "", "да"]
+        second = ["7", "srv", "База на сервере", "2", "srv01:1541", "Разработка",
+                  "src/Моя конфигурация", "да", "макет, тест2", "feature/*", "Платформа 1С/1cv8",
+                  "Иван Петров", "SYNC_PASS", "", "да"]
+        result = self.cli(answers=["", *first, *second, "status", "6", "1", "status", "0"])
+        self.assertIn("Копия базы", result.stdout)
+        self.assertIn("srv01:1541/Разработка", result.stdout)
+        self.assertNotIn("secret://", result.stdout + result.stderr)
+        data = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["default"], "demo")
+        file, server = data["databases"]
+        self.assertEqual(file["path"], "Копия базы")
+        self.assertEqual(file["configSrc"], "src/Моя конфигурация")
+        self.assertEqual(server["password"], "secret://env/SYNC_PASS")
+        self.assertEqual(server["aliases"], ["макет", "тест2"])
+        self.assertEqual(server["branches"], ["feature/*"])
+        listed = self.cli("bases", "--json").stdout
+        self.assertEqual(len(json.loads(listed)["databases"]), 2)
+        self.assertNotIn("SYNC_PASS", listed)
+        self.assertNotIn("Иван Петров", listed)
+        for item in (".sync/state.json", ".v8-project.json"):
+            self.assertEqual(self.git("check-ignore", item), item)
+        self.assertFalse((self.root / ".sync/state.json").exists())
+        self.assertEqual(json.loads(self.cli("status", "--json").stdout)["database"], "demo")
+        for alias in ("МАКЕТ", "База на сервере", "srv"):
+            self.assertEqual(json.loads(self.cli("status", alias, "--json").stdout)["database"], "srv")
+        self.git("switch", "-qc", "feature/test")
+        self.assertEqual(json.loads(self.cli("status", "--json").stdout)["database"], "srv")
+        self.assertEqual(json.loads(self.cli("status", "demo", "--json").stdout)["database"], "demo")
+
+    def test_cancel_first_run_and_invalid_paths_leave_no_settings_or_state(self):
+        self.settings.unlink()
+        self.write("Копия/1Cv8.1CD", b"")
+        result = self.cli("--project", str(self.root / "src"), answers=[
+            "1", "demo", "", "", "missing", "Копия", "../", "src/cf", "", "", "0"])
+        self.assertIn("1Cv8.1CD", result.stdout)
+        self.assertIn("configSrc", result.stdout)
+        self.assertFalse(self.settings.exists())
+        self.assertFalse((self.root / ".sync").exists())
+
+    def test_guided_edit_retains_unknown_settings_password_and_other_base(self):
+        self.write("base/1Cv8.1CD", b"")
+        self.project["extra"] = {"property": 15}
+        self.project["databases"][0].update({"password": "do-not-show", "custom": ["value"]})
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        self.save_base()
+        state = (self.root / ".sync/state.json").read_bytes()
+        result = self.cli("menu", answers=["test-alias", "8", "Копия", "", "", "", "да",
+                                           "", "", "", "", "", "да", "0"])
+        self.assertNotIn("do-not-show", result.stdout + result.stderr)
+        self.project["databases"][0]["name"] = "Копия"
+        self.project["databases"][0]["type"] = "file"
+        self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), self.project)
+        self.assertEqual((self.root / ".sync/state.json").read_bytes(), state)
+
+    def test_cancel_or_duplicate_id_preserves_existing_json_byte_for_byte(self):
+        original = self.settings.read_bytes()
+        result = self.cli("menu", answers=["test", "7", "TEST", ":q", "0"])
+        self.assertIn("id", result.stdout)
+        self.assertEqual(self.settings.read_bytes(), original)
+        self.cli("menu", answers=["test", "8", "Другое имя"])
+        self.assertEqual(self.settings.read_bytes(), original)
+
+    def test_two_targets_require_explicit_selection_and_keep_separate_state(self):
+        self.save_base()
+        self.write("src/cf/Catalogs/Old.xml", b"changed")
+        other = self.commit("second branch snapshot")
+        self.cli("init", "other", "--dump-dir", self.dump())
+        result = self.cli("menu", answers=["", "other", "status", "6", "test-alias", "plan", "0"])
+        self.assertIn("base2", result.stdout)
+        self.assertIn(self.first, result.stdout)
+        self.assertIn(other, result.stdout)
+        self.assertIn("Catalogs/Old.xml", result.stdout)
+        self.assertEqual(json.loads(self.cli("status", "other", "--json").stdout)["pending"], 0)
+        self.assertEqual(json.loads(self.cli("status", "test", "--json").stdout)["pending"], 1)
+
+    def test_project_override_precedes_script_and_current_project(self):
+        with TemporaryDirectory(prefix="Запуск извне ") as external:
+            result = self.cli("--project", str(self.root / "src"), "status", "other", "--json", cwd=external)
+            self.assertEqual(json.loads(result.stdout)["database"], "other")
+            self.assertIn("test", self.cli("bases", "--project", str(self.root), cwd=external).stdout)
+            self.assertIn("Git", self.cli("menu", "--project", external, code=2).stderr)
+
+    def test_help_for_every_command_and_safe_parse_errors(self):
+        for name in ("", "status", "init", "plan", "load", "dump", "menu", "bases"):
+            result = self.cli(*([name] if name else []), "--help")
+            self.assertIn("macOS", result.stdout)
+            self.assertIn("Windows", result.stdout)
+            self.assertIn("Linux", result.stdout)
+            self.assertNotIn("для базы 1С", result.stdout)
+            if name in {"load", "dump"}:
+                self.assertIn("--apply", result.stdout)
+                self.assertIn("просмотр", result.stdout)
+        self.assertIn("--help", self.cli("loadd", code=2).stderr)
+        self.assertIn("--help", self.cli("load", "test", "--app", code=2).stderr)
+
+    def test_first_run_guide_identifies_missing_tools_without_connecting_or_saving(self):
+        self.settings.unlink()
+        self.write("Плагины/db-dump-xml/scripts/db-dump-xml.py", b"raise SystemExit(99)")
+        result = self.cli("menu", "--skills-dir", "Плагины", answers=["", "9", "0"])
+        self.assertIn("db-dump-xml.py", result.stdout)
+        self.assertIn("db-load-xml", result.stdout)
+        self.assertIn("--skills-dir", result.stdout)
+        self.assertIn("git diff", result.stdout)
+        self.assertFalse(self.settings.exists())
+        self.assertFalse((self.root / ".sync").exists())
+
+    def test_malformed_paths_do_not_trap_user_in_menu(self):
+        self.project["databases"][0]["configSrc"] = "../вне проекта"
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        result = self.cli("menu", answers=["test", "6", "other", "status", "0"])
+        self.assertIn("configSrc", result.stderr)
+        self.assertIn("base2", result.stdout)
+        self.assertIn(self.first, result.stdout)
+
+    def test_wizard_protects_concurrent_changes_and_respects_gitignore(self):
+        other = {**self.project, "custom": "other window"}
+        self.write(".v8-project.json", json.dumps(other).encode())
+        excludes = self.root / ".git/info/exclude"
+        original = excludes.read_bytes() if excludes.is_file() else None
+        with self.assertRaises(sync["SyncError"]):
+            sync["save_project"](self.root, self.project, {"databases": []})
+        self.assertEqual(sync["read_project"](self.root), other)
+        sync["save_project"](self.root, other, self.project)
+        self.assertEqual(excludes.read_bytes() if excludes.is_file() else None, original)
+        self.assertFalse((self.root / ".sync/operation.lock").exists())
+
+    def test_ambiguous_branch_and_alias_require_id_without_implicit_fallback(self):
+        for db in self.project["databases"]:
+            db.update({"branches": ["main"], "aliases": ["учёт"]})
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        self.assertIn("id", self.cli("status", "--json", code=2).stderr)
+        self.assertIn("id", self.cli("status", "УЧЁТ", "--json", code=2).stderr)
+        result = self.cli("menu", answers=["учёт", "2", "status", "0"])
+        self.assertIn("base2", result.stdout)
+        self.assertEqual(json.loads(self.cli("status", "other", "--json").stdout)["database"], "other")
+
+    def test_existing_settings_with_bad_json_or_unknown_database_are_not_overwritten(self):
+        self.assertIn("test", self.cli("status", "missing", code=2).stderr)
+        self.write(".v8-project.json", b'{"databases": [')
+        self.assertIn("JSON", self.cli("menu", code=2).stderr)
+        self.assertEqual(self.settings.read_bytes(), b'{"databases": [')
+
+
+class PortabilityTests(GitRepositoryTestCase):
+    def test_native_paths_with_spaces_and_cyrillic_reach_skills_as_separate_arguments(self):
+        self.write("Копия 1С/1Cv8.1CD", b"")
+        db = {"id": "copy", "name": "Проверка 1С", "type": "file", "path": "Копия 1С",
+              "user": "Иван Орлов", "configSrc": "src/cf"}
+        server = {"id": "remote", "type": "server", "server": "test:1541", "ref": "Учётная база",
+                  "user": "Анна", "configSrc": "src/cf"}
+        self.write("Навыки 1С/db-dump-xml/scripts/db-dump-xml.py", """
+from pathlib import Path
+import json
+import shutil
+import sys
+
+args = sys.argv[1:]
+Path("received.json").write_text(json.dumps(args), encoding="utf-8")
+shutil.copytree("src/cf", args[args.index("-ConfigDir") + 1], dirs_exist_ok=True)
+print("Готово", file=sys.stderr)
+""".encode("utf-8"))
+        for system, executable in (("Windows", "bin/1cv8.exe"), ("Linux", "1cv8"),
+                                   ("macOS", "1cv8.app/Contents/MacOS/1cv8")):
+            with self.subTest(system=system):
+                db["v8path"] = f"Платформа 1С/{system}/{executable}"
+                self.write(db["v8path"], b"")
+                executable_path = self.root / db["v8path"]
+                if system == "macOS":
+                    db["v8path"] = str(executable_path.parents[2])
+                self.write(".v8-project.json", json.dumps({"databases": [db, server]}).encode())
+                result = self.cli("init", "Проверка 1С", "--json", "--skills-dir", "Навыки 1С")
+                self.assertIn("Готово", result.stderr)
+                self.assertTrue(json.loads(result.stdout)["matched"])
+                args = json.loads((self.root / "received.json").read_text(encoding="utf-8"))
+                self.assertEqual(args[:6], ["-V8Path", str(executable_path),
+                                           "-InfoBasePath", str(self.root / "Копия 1С"), "-UserName", "Иван Орлов"])
+        self.cli("init", "remote", "--json", "--skills-dir", "Навыки 1С")
+        args = json.loads((self.root / "received.json").read_text(encoding="utf-8"))
+        self.assertEqual(args[:6], ["-InfoBaseServer", "test:1541", "-InfoBaseRef", "Учётная база",
+                                    "-UserName", "Анна"])
+
+    def test_merge_platform_selection_and_designer_call_without_launching_1c(self):
+        from types import SimpleNamespace
+
+        def fake_ibcmd(command, **options):
+            folder = options["cwd"]
+            self.assertEqual(command[0], str(ibcmd))
+            self.assertIn(f"--import={staging}", command)
+            self.assertNotIn("-UserName", command)
+            (folder / "donor/1Cv8.1CD").touch()
+            return subprocess.CompletedProcess(command, 0)
+
+        def fake_dump(folder, donor, directory, skill, arguments):
+            self.assertEqual(skill, "db-dump-cf")
+            self.assertEqual(donor, {"path": str(folder / "donor"), "v8path": str(ibcmd)})
+            Path(arguments[arguments.index("-OutputFile") + 1]).write_bytes(b"synthetic")
+
+        def fake_designer(executable, arguments):
+            self.assertEqual(executable, str(designer))
+            self.assertEqual(arguments[:3], ["DESIGNER", "/S", '"srv:1541/Тестовая копия"'])
+            self.assertIn("/MergeCfg", arguments)
+            self.assertIn('"' + str(folder / "source.cf") + '"', arguments)
+            self.assertNotIn("/UpdateDBCfg", arguments)
+            (folder / "merge.log").touch()
+            return subprocess.CompletedProcess(arguments, 0)
+
+        skills = {
+            "resolve_v8path": lambda path, db: path,
+            "quote_text": lambda value: f'"{value}"',
+            "resolve_secret": str,
+            "SecretError": ValueError,
+            "reject_secret_user": lambda *_: None,
+            "secure_command_line_enabled": lambda _: False,
+            "build_platform_launch": lambda path, command, *args: {"arguments": command},
+            "run_v8": fake_designer,
+            "remove_platform_launch": lambda launch: None,
+        }
+        for system, suffix in (("nt", ".exe"), ("posix", "")):
+            with self.subTest(system=system):
+                folder = self.root / f"Тест обмена {system}"
+                staging = folder / "Снимок XML"
+                staging.mkdir(parents=True)
+                designer = folder / ("1cv8" + suffix)
+                ibcmd = folder / ("ibcmd" + suffix)
+                designer.touch()
+                ibcmd.touch()
+                db = {"type": "server", "server": "srv:1541", "ref": "Тестовая копия", "v8path": str(designer)}
+                namespace = sync["prepare_merge"].__globals__
+                with patch.dict(namespace, skill_script=lambda *_: folder / "stub.py", run_database_skill=fake_dump,
+                                os=SimpleNamespace(name=system)), patch.object(runpy, "run_path", return_value=skills), \
+                        patch.object(subprocess, "run", side_effect=fake_ibcmd):
+                    merge = sync["prepare_merge"](self.root, db, staging, None)
+                    merge(["Catalog.New"], [])
+                self.assertTrue((folder / "settings.xml").is_file())
+
+    def test_platform_arguments_and_git_paths_on_windows_and_posix(self):
+        from pathlib import PureWindowsPath, PurePosixPath
+
+        for style, directory, executable in (
+            (PureWindowsPath, r"C:\Program Files\Платформа 1С\bin", "1cv8.exe"),
+            (PureWindowsPath, r"\\файлы\Базы и программы\bin", "1cv8.exe"),
+            (PurePosixPath, "/opt/1cv8/Тестовая версия", "1cv8"),
+            (PurePosixPath, "/Applications/Платформа 1С.app/Contents/MacOS", "1cv8"),
+        ):
+            designer = style(directory) / executable
+            source = style(directory) / "Проект с пробелами"
+            db = {"v8path": str(designer), "server": "srv", "ref": "Тестовая база"}
+            with self.subTest(directory=directory), patch.dict(sync["connection_arguments"].__globals__,
+                                                               configured_path=lambda root, value: style(value)):
+                args = sync["connection_arguments"](db, source)
+                self.assertEqual(args[:2], ["-V8Path", str(designer)])
+                self.assertEqual(args[2:], ["-InfoBaseServer", "srv", "-InfoBaseRef", "Тестовая база"])
+                self.assertEqual((source / "src" / "Моя база").relative_to(source).as_posix(), "src/Моя база")
+
+    def test_unix_launcher_from_outside_and_windows_script_path(self):
+        directory = self.root / "Программы 1С"
+        repository = SCRIPT.parents[1]
+        shutil.copytree(repository / "scripts", directory / "scripts", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        for launcher in ("1c-sync", "1c-sync.command", "1c-sync.cmd"):
+            shutil.copy2(repository / launcher, directory / launcher)
+        if os.name == "nt":
+            launchers = [["cmd", "/c", str(directory / "1c-sync.cmd")]]
+        else:
+            launchers = [["sh", str(directory / name)] for name in ("1c-sync", "1c-sync.command")]
+        for launcher in launchers:
+            result = subprocess.run([*launcher, "status", "--project", str(self.root), "test", "--json"],
+                                    cwd=self.root, capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["database"], "test")
+        self.assertIn('"%~dp0scripts\\1c-sync.py" %*', (directory / "1c-sync.cmd").read_text(encoding="ascii"))
+        self.assertNotIn(b"\r", (directory / "1c-sync").read_bytes())
 
 
 class MergeTests(GitRepositoryTestCase):
@@ -776,6 +1447,60 @@ for name in names:
         self.git("add", "src/cf")
         self.git("commit", "-qm", "change committed object")
         return self.git("rev-parse", "HEAD")
+
+    def menu(self, *answers):
+        return self.cli("menu", "--skills-dir", "skills", answers=("test", *answers, "0"))
+
+    def test_menu_previews_and_cancels_load_then_confirms_only_active_id(self):
+        head = self.commit_object_change()
+        reviewed = self.menu("plan", "4", "", "load", "да other")
+        self.assertIn("Catalogs/Old.xml", reviewed.stdout)
+        self.assertIn("да test", reviewed.stdout)
+        self.assertEqual(self.calls(), ["dump", "dump"])
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+        result = self.menu("load", "да test")
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertEqual(self.calls()[-4:], ["dump", "dump", "load", "dump"])
+        self.assertEqual(sync["database_state"](self.root, "test")["commit"], head)
+
+    def test_menu_dump_cancellation_apply_and_commit_followed_by_init(self):
+        self.write("base/configuration/Catalogs/Old.xml", b"From 1C\n")
+        (self.root / "base/configuration/binary.bin").unlink()
+        result = self.menu("dump", "")
+        self.assertIn("binary.bin", result.stdout)
+        self.assertTrue((self.root / "src/cf/binary.bin").is_file())
+        self.assertFalse(self.git("status", "--short", "--", "src/cf"))
+        self.menu("5", "да test")
+        self.assertFalse((self.root / "src/cf/binary.bin").exists())
+        self.assertEqual((self.root / "src/cf/Catalogs/Old.xml").read_bytes(), b"From 1C\n")
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+        self.git("add", "src/cf")
+        self.git("commit", "-qm", "import")
+        result = self.menu("init", "", "init", "да", "status")
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertEqual(sync["database_state"](self.root, "test")["commit"], self.git("rev-parse", "HEAD"))
+
+    def test_menu_rechecks_export_before_writing_files(self):
+        self.write("base/configuration/Catalogs/Old.xml", b"preview")
+        fake = self.root / "skills/db-dump-xml/scripts/db-dump-xml.py"
+        with fake.open("ab") as stream:
+            stream.write(b"\n(base / 'configuration/Catalogs/Old.xml').write_bytes(b'drift')\n")
+        result = self.menu("dump", "да test")
+        self.assertIn("изменилась", result.stderr)
+        self.assertEqual(self.calls(), ["dump", "dump"])
+        self.assertFalse(self.git("status", "--short", "--", "src/cf"))
+
+    def test_menu_never_offers_apply_on_mismatch_or_dirty_files(self):
+        self.commit_object_change()
+        self.write("base/configuration/Catalogs/Old.xml", b"independent changes")
+        result = self.menu("load", "да test")
+        self.assertNotIn("Для записи введите", result.stdout)
+        self.assertIn("Old.xml", result.stdout)
+        self.write("src/cf/Правки.xml", b"local")
+        result = self.menu("load", "да test")
+        self.assertIn("Правки.xml", result.stderr)
+        self.assertEqual(self.calls(), ["dump"])
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
 
     def test_load_preview_and_apply_verify_and_record_head(self):
         head = self.commit_object_change()

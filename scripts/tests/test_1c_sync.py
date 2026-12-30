@@ -324,6 +324,15 @@ class CatalogTests(GitRepositoryTestCase):
         (root / ".v8-project.json").write_text(json.dumps(data), encoding="utf-8")
         return root
 
+    def test_documented_project_example_works_in_commands_and_help(self):
+        self.data("projects", "add", "myBase", str(self.root))
+        listing = self.data("--project", "@myBase", "bases")
+        self.assertEqual(listing["project"], str(self.root))
+        self.assertEqual(self.data("search", "myBase")["databases"][0]["project"], "myBase")
+        for command in ("menu", "status", "run"):
+            with self.subTest(command=command):
+                self.assertIn("@myBase", self.cli(command, "--help").stdout)
+
     def test_catalog_persists_across_processes_project_override_and_branch_defaults(self):
         entry = self.data("projects", "add", "Учёт", str(self.root / "src"))
         self.assertEqual(entry["path"], str(self.root))
@@ -370,8 +379,8 @@ class CatalogTests(GitRepositoryTestCase):
     def test_interactive_search_switch_tools_cancel_and_recent_order(self):
         self.data("projects", "add", "help", str(self.root))
         self.data("projects", "add", "erp", str(self.second_project()))
-        result = self.cli("menu", cwd=self.empty_cwd, answers=["б", "склад", "1", "status", "10",
-                                                               "cf", "", "11", "@help", "other", "status", "0"])
+        result = self.cli("menu", cwd=self.empty_cwd, answers=["б", "склад", "1", "status", "11",
+                                                               "cf", "", "12", "@help", "other", "status", "0"])
         self.assertIn("SRV-01:1541", result.stdout)
         self.assertIn("base2", result.stdout)
         self.assertIn("1c-sync", result.stdout)
@@ -529,9 +538,9 @@ print("Пример")
         self.assertTrue(result["executed"])
         calls = self.root / "calls.json"
         self.assertEqual(json.loads(calls.read_bytes()), ["test", "main"])
-        self.cli("menu", "--project", "@demo", answers=["other", "10", "show", "да test", "0"])
+        self.cli("menu", "--project", "@demo", answers=["other", "11", "show", "да test", "0"])
         self.assertEqual(json.loads(calls.read_bytes()), ["test", "main"])
-        self.cli("menu", "--project", "@demo", answers=["other", "10", "show", "да other", "0"])
+        self.cli("menu", "--project", "@demo", answers=["other", "11", "show", "да other", "0"])
         self.assertEqual(json.loads(calls.read_bytes()), ["other", "main"])
         self.data("tools", "remove", "show")
         self.assertTrue(script.is_file())
@@ -682,7 +691,7 @@ raise SystemExit(4)
         second = self.second_project()
         self.data("projects", "add", "first", str(self.root))
         self.data("projects", "add", "second", str(second))
-        result = self.cli("menu", answers=["@first", "test", "11", "@second", "copy", "status", "0"])
+        result = self.cli("menu", answers=["@first", "test", "12", "@second", "copy", "status", "0"])
         self.assertIn("@first", result.stdout)
         self.assertIn("@second", result.stdout)
         self.assertIn("copy", result.stdout)
@@ -708,8 +717,8 @@ assert all(value != 'do-not-export' for value in os.environ.values())
 Path('selected.txt').write_text(os.environ['ONEC_SYNC_DATABASE'], encoding='utf-8')
 """, encoding="utf-8")
         self.cli("tools", "add", "ctx", str(script))
-        self.cli("menu", cwd=self.empty_cwd, answers=["@first", "test", "12", "склад", "1",
-                                                       "10", "ctx", "да test", "0"])
+        self.cli("menu", cwd=self.empty_cwd, answers=["@first", "test", "13", "склад", "1",
+                                                       "11", "ctx", "да test", "0"])
         self.assertFalse((self.root / "selected.txt").exists())
         self.assertEqual((second / "selected.txt").read_text(encoding="utf-8"), "test")
         self.assertFalse((second / ".sync/state.json").exists())
@@ -744,9 +753,9 @@ class MenuTests(GitRepositoryTestCase):
         self.assertIn("\n\n  Управление\n", result.stdout)
         self.assertIn("Git → Конфигуратор", result.stdout)
         self.assertIn("Конфигуратор → файлы проекта", result.stdout)
-        shortcuts = [line.split()[0] for line in result.stdout.splitlines()
-                     if line.endswith((" status", " init", " plan", " compare", " load", " dump"))]
-        self.assertEqual(shortcuts, ["1", "2", "3", "С", "4", "5"] * 2)
+        commands = ["status", "init", "plan", "compare", "load", "dump"]
+        rows = [line.split() for line in result.stdout.splitlines() if line.endswith(tuple(" " + c for c in commands))]
+        self.assertEqual([(row[0], row[-1]) for row in rows], [(str(i), cmd) for i, cmd in enumerate(commands, 1)] * 2)
         self.assertNotIn("\033[", result.stdout)
         self.assertNotIn("Введите номер от", result.stdout)
         self.assertNotIn("Сверка и обмен", result.stdout.rsplit("HEAD:", 1)[-1])
@@ -761,6 +770,15 @@ class MenuTests(GitRepositoryTestCase):
         self.assertTrue(all(len(line) <= 42 for line in result.stdout.splitlines()), result.stdout)
         self.assertFalse(any("Сменить базу" in line and "Скрипты" in line for line in result.stdout.splitlines()))
         self.assertNotIn("\033[", result.stdout)
+
+    def test_menu_numbers_stay_contiguous_and_search_uses_13(self):
+        with patch.dict(os.environ, COLUMNS="54"):
+            result = self.cli("menu", answers=["test", "13", "нет-совпадений", "0"])
+        first = result.stdout.split("Сверка и обмен", 1)[1].split("Номер или команда", 1)[0]
+        self.assertEqual([line.split()[0] for line in first.splitlines() if line.strip() and line.split()[0].isdigit()],
+                         [str(n) for n in range(1, 14)] + ["0"])
+        self.assertIn("Поиск по всем базам", result.stdout)
+        self.assertNotIn("Ошибка:", result.stderr)
 
     def test_no_color_disables_terminal_styling(self):
         output = io.StringIO()
@@ -779,10 +797,10 @@ class MenuTests(GitRepositoryTestCase):
         self.commit("XML with spaces")
         first = ["1", "demo", "Тестовая копия", "1", '"Копия базы/1Cv8.1CD"',
                  "src/Моя конфигурация", "", "да"]
-        second = ["7", "srv", "База на сервере", "2", "srv01:1541", "Разработка",
+        second = ["8", "srv", "База на сервере", "2", "srv01:1541", "Разработка",
                   "src/Моя конфигурация", "да", "макет, тест2", "feature/*", "Платформа 1С/1cv8",
                   "Иван Петров", "SYNC_PASS", "", "да"]
-        result = self.cli(answers=["", *first, *second, "status", "6", "1", "status", "0"])
+        result = self.cli(answers=["", *first, *second, "status", "7", "1", "status", "0"])
         self.assertIn("Копия базы", result.stdout)
         self.assertIn("srv01:1541/Разработка", result.stdout)
         self.assertNotIn("secret://", result.stdout + result.stderr)
@@ -825,7 +843,7 @@ class MenuTests(GitRepositoryTestCase):
         self.write(".v8-project.json", json.dumps(self.project).encode())
         self.save_base()
         state = (self.root / ".sync/state.json").read_bytes()
-        result = self.cli("menu", answers=["test-alias", "8", "Копия", "", "", "", "да",
+        result = self.cli("menu", answers=["test-alias", "9", "Копия", "", "", "", "да",
                                            "", "", "", "", "", "да", "0"])
         self.assertNotIn("do-not-show", result.stdout + result.stderr)
         self.project["databases"][0]["name"] = "Копия"
@@ -835,10 +853,10 @@ class MenuTests(GitRepositoryTestCase):
 
     def test_cancel_or_duplicate_id_preserves_existing_json_byte_for_byte(self):
         original = self.settings.read_bytes()
-        result = self.cli("menu", answers=["test", "7", "TEST", ":q", "0"])
+        result = self.cli("menu", answers=["test", "8", "TEST", ":q", "0"])
         self.assertIn("id", result.stdout)
         self.assertEqual(self.settings.read_bytes(), original)
-        self.cli("menu", answers=["test", "8", "Другое имя"])
+        self.cli("menu", answers=["test", "9", "Другое имя"])
         self.assertEqual(self.settings.read_bytes(), original)
 
     def test_two_targets_require_explicit_selection_and_keep_separate_state(self):
@@ -846,7 +864,7 @@ class MenuTests(GitRepositoryTestCase):
         self.write("src/cf/Catalogs/Old.xml", b"changed")
         other = self.commit("second branch snapshot")
         self.cli("init", "other", "--dump-dir", self.dump())
-        result = self.cli("menu", answers=["", "other", "status", "6", "test-alias", "plan", "0"])
+        result = self.cli("menu", answers=["", "other", "status", "7", "test-alias", "plan", "0"])
         self.assertIn("base2", result.stdout)
         self.assertIn(self.first, result.stdout)
         self.assertIn(other, result.stdout)
@@ -877,7 +895,7 @@ class MenuTests(GitRepositoryTestCase):
     def test_first_run_guide_identifies_missing_tools_without_connecting_or_saving(self):
         self.settings.unlink()
         self.write("Плагины/db-dump-xml/scripts/db-dump-xml.py", b"raise SystemExit(99)")
-        result = self.cli("menu", "--skills-dir", "Плагины", answers=["", "9", "0"])
+        result = self.cli("menu", "--skills-dir", "Плагины", answers=["", "2", "0"])
         self.assertIn("db-dump-xml.py", result.stdout)
         self.assertIn("db-load-xml", result.stdout)
         self.assertIn("--skills-dir", result.stdout)
@@ -888,7 +906,7 @@ class MenuTests(GitRepositoryTestCase):
     def test_malformed_paths_do_not_trap_user_in_menu(self):
         self.project["databases"][0]["configSrc"] = "../вне проекта"
         self.write(".v8-project.json", json.dumps(self.project).encode())
-        result = self.cli("menu", answers=["test", "6", "other", "status", "0"])
+        result = self.cli("menu", answers=["test", "7", "other", "status", "0"])
         self.assertIn("configSrc", result.stderr)
         self.assertIn("base2", result.stdout)
         self.assertIn(self.first, result.stdout)
@@ -1543,7 +1561,7 @@ for name in names:
 
     def test_menu_previews_and_cancels_load_then_confirms_only_active_id(self):
         head = self.commit_object_change()
-        reviewed = self.menu("plan", "4", "", "load", "да other")
+        reviewed = self.menu("plan", "5", "", "load", "да other")
         self.assertIn("Catalogs/Old.xml", reviewed.stdout)
         self.assertIn("да test", reviewed.stdout)
         self.assertEqual(self.calls(), ["dump", "dump"])
@@ -1560,7 +1578,7 @@ for name in names:
         self.assertIn("binary.bin", result.stdout)
         self.assertTrue((self.root / "src/cf/binary.bin").is_file())
         self.assertFalse(self.git("status", "--short", "--", "src/cf"))
-        self.menu("5", "да test")
+        self.menu("6", "да test")
         self.assertFalse((self.root / "src/cf/binary.bin").exists())
         self.assertEqual((self.root / "src/cf/Catalogs/Old.xml").read_bytes(), b"From 1C\n")
         self.assertEqual(self.state_path.read_bytes(), self.before_state)
@@ -1709,7 +1727,7 @@ for name in names:
             self.assertEqual(self.calls(), ["dump"] * 3)
 
     def test_compare_shortcut_accepts_both_layouts_after_plan_and_in_menu(self):
-        reviewed = self.menu("C", "с", "c", "С", "13", "compare")
+        reviewed = self.menu("C", "с", "c", "С", "4", "compare")
         self.assertNotIn("Ошибка:", reviewed.stderr)
         self.assertEqual(self.calls(), ["dump"] * 6)
         self.assertEqual(self.state_path.read_bytes(), self.before_state)
@@ -1732,8 +1750,8 @@ for name in names:
         before = self.state_path.read_bytes()
         result = self.menu("3", "с", "д 1", "все", "да test")
         self.assertNotIn("Ошибка:", result.stderr)
-        self.assertIn("С (compare)", result.stdout)
-        self.assertNotIn("5 (dump) для просмотра выгрузки", result.stdout)
+        self.assertIn("4 (compare)", result.stdout)
+        self.assertNotIn("6 (dump) для просмотра выгрузки", result.stdout)
         self.assertIn("test/sync", result.stdout)
         self.assertIn("Ветка", result.stdout)
         self.assertIn("УДАЛИТЬ", result.stdout)
@@ -1779,7 +1797,7 @@ for name in names:
     def test_compare_via_dump_when_git_is_ahead_needs_explicit_selection(self):
         self.commit_object_change()
         self.write("base/configuration/New.xml", b"changed in 1C")
-        result = self.menu("5", "д 2", "б", "да other", "5", "б", "да test")
+        result = self.menu("6", "д 2", "б", "да other", "6", "б", "да test")
         self.assertNotIn("Ошибка:", result.stderr)
         self.assertIn("Только в Git", result.stdout)
         self.assertIn("Только в 1С", result.stdout)
@@ -1805,7 +1823,7 @@ for name in names:
         self.git("add", "src/cf")
         self.git("commit", "-qm", "remove test comment")
         self.write("base/configuration/" + name, baseline.replace("Г = 4", "Г = 5").encode())
-        result = self.menu("13", "д 1", "+1", "да test")
+        result = self.menu("4", "д 1", "+1", "да test")
         self.assertNotIn("Ошибка:", result.stderr)
         self.assertIn("-// SYNC-TEST-1", result.stdout)
         self.assertIn("+Г = 5", result.stdout)
@@ -1851,12 +1869,12 @@ for name in names:
         report = json.loads(self.command("compare", "--json").stdout)
         self.assertEqual(report["files"][0]["take"], "deleted")
         self.assertEqual(report["files"][1]["kind"], "same")
-        self.menu("13", "", "13", "1", "")
+        self.menu("4", "", "4", "1", "")
         self.assertTrue((self.root / "src/cf/binary.bin").is_file())
         fake = self.root / "skills/db-dump-xml/scripts/db-dump-xml.py"
         with fake.open("ab") as script:
             script.write(b"\n(base / 'configuration/Changed.xml').write_bytes(b'drift')\n")
-        result = self.menu("13", "1", "да test")
+        result = self.menu("4", "1", "да test")
         self.assertIn("изменилась", result.stderr)
         self.assertTrue((self.root / "src/cf/binary.bin").is_file())
         self.assertEqual(self.state_path.read_bytes(), self.before_state)
@@ -1865,7 +1883,7 @@ for name in names:
         self.commit_object_change()
         self.write("base/configuration/Catalogs/Old.xml", b"conflicting text")
         self.write("base/configuration/New.xml", b"new")
-        result = self.menu("13", "б +2", "д 2", "1", "да test")
+        result = self.menu("4", "б +2", "д 2", "1", "да test")
         self.assertNotIn("Ошибка:", result.stderr)
         self.assertIn("Конфликт строк", result.stdout)
         self.assertIn("+conflicting text", result.stdout)
@@ -1892,7 +1910,7 @@ for name in names:
     def test_compare_unchanged_head_and_1c_after_same_change_suggests_init(self):
         self.commit_object_change()
         self.write("base/configuration/Catalogs/Old.xml", b"new content\n")
-        reviewed = self.menu("13")
+        reviewed = self.menu("4")
         self.assertIn("init (2)", reviewed.stdout)
         self.assertNotIn("Для записи введите", reviewed.stdout)
         self.assertEqual(self.calls(), ["dump"])
@@ -1900,12 +1918,12 @@ for name in names:
 
     def test_compare_plan_guidance_without_git_changes_or_with_dirty_tree(self):
         plan = self.menu("3")
-        self.assertIn("5 (dump)", plan.stdout)
-        self.assertNotIn("С (compare)", plan.stdout)
+        self.assertIn("6 (dump)", plan.stdout)
+        self.assertNotIn("4 (compare)", plan.stdout)
         self.commit_object_change()
         self.write("src/cf/Unsaved.xml", b"working")
         dirty = self.menu("3")
-        self.assertNotIn("С (compare)", dirty.stdout)
+        self.assertNotIn("4 (compare)", dirty.stdout)
         self.assertIn("в коммите", dirty.stdout)
         self.assertEqual(self.calls(), [])
 

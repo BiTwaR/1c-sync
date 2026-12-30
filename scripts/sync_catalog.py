@@ -42,7 +42,7 @@ def key(value: str) -> str:
 def validate_id(value: str) -> str:
     value = normalize("NFC", value.strip().removeprefix("@"))
     if not re.fullmatch(r"[\w][\w.-]*", value) or value.isdecimal():
-        raise CatalogError("Для короткого имени используйте буквы, цифры, точку, дефис или _. Пример: helpdesk.")
+        raise CatalogError("Для короткого имени используйте буквы, цифры, точку, дефис или _. Пример: myBase.")
     return value
 
 

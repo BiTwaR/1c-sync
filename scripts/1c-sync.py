@@ -1328,10 +1328,10 @@ def plan_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
         if plan["config_dirty"]:
             print("Сначала сохраните локальные изменения конфигурации в коммите и повторите план.")
         elif plan["count"]:
-            print("Если правили и в Конфигураторе, выберите С (compare) для сравнения и выбора файлов.")
-            print("Если меняли только Git, проверьте загрузку через 4 (load).")
+            print("Если правили и в Конфигураторе, выберите 4 (compare) для сравнения и выбора файлов.")
+            print("Если меняли только Git, проверьте загрузку через 5 (load).")
         else:
-            print("Если работали в Конфигураторе, выберите 5 (dump) для просмотра выгрузки.")
+            print("Если работали в Конфигураторе, выберите 6 (dump) для просмотра выгрузки.")
     return 0
 
 
@@ -1879,7 +1879,7 @@ def dump_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
     if plan["count"]:
         if args.apply:
             raise SyncError(f"В HEAD есть незагруженные изменения конфигурации ({plan['count']}). "
-                            f"Выберите файлы через compare {database['id']} (клавиша С в меню обмена).")
+                            f"Выберите файлы через compare {database['id']} (пункт 4 в меню обмена).")
         return compare_command(root, database, args, plan=plan)
     source = plan["configSrc"]
     head = committed_config(root, plan["head"], source)
@@ -2409,7 +2409,7 @@ def advanced_fields(root: Path, db: dict[str, Any]) -> None:
     elif platform:
         executable = platform_path(root, platform)
         if not executable.exists():
-            print(f"Путь к платформе пока недоступен: {executable}. Перед сверкой проверьте его в пункте 8.")
+            print(f"Путь к платформе пока недоступен: {executable}. Перед сверкой проверьте его в пункте 9.")
         db["v8path"] = platform
     user = ask("Пользователь 1С", db.get("user") or "")
     if user == "-":
@@ -2696,7 +2696,7 @@ def tools_menu(root: Path | None = None, database: dict[str, Any] | None = None,
         elif choice.casefold() in {"п", "p"}:
             settings_menu()
         elif database is None:
-            print("Для запуска откройте проект и выберите базу, затем пункт 10.")
+            print("Для запуска откройте проект и выберите базу, затем пункт 11.")
         else:
             item = numbered_item(items, choice) or catalog.lookup(items, choice)
             launch_tool(root, database, project, item, skills, execute=False, interactive=True)
@@ -2759,7 +2759,7 @@ def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any]
             raise SyncError("Настройки изменились. Заново выберите базу.")
         result = COMMANDS[command](root, database, args)
     if result == 1:
-        print("Проверьте адрес базы, ветку и точку сверки. Для сравнения с 1С выберите С (compare).")
+        print("Проверьте адрес базы, ветку и точку сверки. Для сравнения с 1С выберите 4 (compare).")
     elif command == "init":
         print("Далее проверьте состояние (1) и посмотрите план (3).")
 
@@ -2778,9 +2778,9 @@ def show_guide(skills: Path | None) -> None:
             field(name, f"{purpose}  ·  {path}")
         except SyncError:
             field(name, f"{purpose}  ·  укажите папку навыков через menu --skills-dir «путь»")
-    section("Навигация")
-    ui_line("Пункт 10 → П сохраняет общие пути к платформе и скриптам. Пункт 8 открывает настройки базы.")
-    ui_line("11 открывает каталог проектов. Введите Б в каталоге или 12 в проекте для поиска базы по адресу.")
+    section("Навигация после выбора базы")
+    ui_line("Пункт 11 → П сохраняет общие пути к платформе и скриптам. Пункт 9 открывает настройки базы.")
+    ui_line("12 открывает каталог проектов. Введите Б в каталоге или 13 в проекте для поиска базы по адресу.")
 
 
 def numbered_item(entries: list[Any], value: str) -> Any:
@@ -2795,7 +2795,7 @@ def connect_project(folder: Path) -> Path:
     if old:
         return registered_root(old)
     print(f"Проект: {root}")
-    alias = ask("Короткое имя для команд, например helpdesk", required=True)
+    alias = ask("Короткое имя для команд, например myBase", required=True)
     if not ask_yes(f"Сохранить @{alias} и исключить параметры и .sync/ из Git локально"):
         raise CancelSetup
     register_project(alias, root)
@@ -2985,15 +2985,15 @@ def exchange_menu(root: Path, alias: str, database: dict[str, Any]) -> str:
         print()
         ui_line(hint, style="1")
     except (AppError, OSError, UnicodeError) as error:
-        print(f"Проверьте настройки базы (8) и локальное состояние. {error}", file=sys.stderr)
+        print(f"Проверьте настройки базы (9) и локальное состояние. {error}", file=sys.stderr)
 
     section("Сверка и обмен")
     for key, command in MENU_KEYS.items():
         option(key, MENU_LABELS[command], command=command)
     section("Управление")
-    actions((6, "Сменить базу"), (7, "Добавить базу"), (8, "Настроить базу"), (9, "Порядок работы"),
-            (10, "Скрипты и выгрузки"), (11, "Сменить проект"), (12, "Поиск по всем базам"), (0, "Выход"))
-    return prompt("Номер, клавиша или команда").casefold()
+    actions((7, "Сменить базу"), (8, "Добавить базу"), (9, "Настроить базу"), (10, "Порядок работы"),
+            (11, "Скрипты и выгрузки"), (12, "Сменить проект"), (13, "Поиск по всем базам"), (0, "Выход"))
+    return prompt("Номер или команда").casefold()
 
 
 def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | None, active: str | None) -> bool:
@@ -3017,19 +3017,19 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 field("Проект", root)
                 section("Начните с тестовой копии для сверки с Git")
                 option(1, "Добавить базу")
-                option(9, "Порядок работы и проверка установки")
-                option(10, "Скрипты и настройки")
-                option(11, "Сменить проект")
+                option(2, "Порядок работы и проверка установки")
+                option(3, "Скрипты и настройки")
+                option(4, "Сменить проект")
                 option(0, "Выход")
                 choice = prompt("Выберите пункт")
                 if choice == "0":
                     return False
-                if choice == "9":
+                if choice == "2":
                     show_guide(skills)
                     continue
-                if choice == "11":
+                if choice == "4":
                     return True
-                if choice == "10":
+                if choice == "3":
                     tools_menu()
                     continue
                 if choice != "1":
@@ -3047,7 +3047,7 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 # Оставляем результат на экране и принимаем следующую команду без лишнего Enter.
                 print()
                 ui_line(f"@{alias}   /   база [{active}]", style="1;36")
-                choice = prompt("Enter — меню   ·   С — сравнить   ·   номер действия   ·   0 — выход").casefold()
+                choice = prompt("Enter — меню   ·   4 — сравнить   ·   номер действия   ·   0 — выход").casefold()
                 after_operation = False
                 if not choice:
                     continue
@@ -3055,31 +3055,31 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 choice = exchange_menu(root, alias, database)
             if choice in {"0", "выход", "exit"}:
                 return False
-            if choice == "10":
+            if choice == "11":
                 tools_menu(root, database, project, skills)
-            elif choice in {"11", "projects"}:
+            elif choice in {"12", "projects"}:
                 return True
-            elif choice in {"12", "search"}:
+            elif choice in {"13", "search"}:
                 selected = search_menu()
                 if selected:
                     root, active = selected
                     alias = remember_open(root)
                     project = read_project(root)
                 continue
-            elif choice == "6":
+            elif choice == "7":
                 active = pick_database(root, project)
                 if not active:
                     return active == ""
-            elif choice in ("7", "8"):
-                active = edit_database(root, project, active if choice == "8" else None)
+            elif choice in ("8", "9"):
+                active = edit_database(root, project, active if choice == "9" else None)
                 project = read_project(root)
-            elif choice in {"9", "help", "?"}:
+            elif choice in {"10", "help", "?"}:
                 show_guide(skills)
                 after_operation = True
             else:
                 command = MENU_SHORTCUTS.get(choice, choice)
                 if command not in COMMANDS:
-                    print("Введите номер, С для сравнения или название команды, например plan.")
+                    print("Введите номер действия или команду, например plan.")
                     continue
                 after_operation = True
                 menu_operation(root, database, project, parser, command, skills)
@@ -3087,15 +3087,14 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
             print("Настройка отменена.")
         except (AppError, OSError, UnicodeError) as error:
             print(f"Ошибка: {error}", file=sys.stderr)
-            print("Проверьте выбранную базу (6), её настройки (8) или порядок работы (9).")
+            print("Проверьте выбранную базу (7), её настройки (9) или порядок работы (10).")
 
 
 # Подсказки общие для меню и командной строки.
 COMMANDS = {"status": status_command, "init": init_command, "plan": plan_command,
             "compare": compare_command, "load": load_command, "dump": dump_command}
-MENU_KEYS = {"1": "status", "2": "init", "3": "plan", "С": "compare", "4": "load", "5": "dump"}
-MENU_SHORTCUTS = {key.casefold(): command for key, command in MENU_KEYS.items()}
-MENU_SHORTCUTS.update({"c": "compare", "13": "compare"})  # Латинская раскладка и прежний номер.
+MENU_KEYS = {str(number): command for number, command in enumerate(COMMANDS, 1)}
+MENU_SHORTCUTS = {**MENU_KEYS, "с": "compare", "c": "compare"}
 MENU_LABELS = {
     "status": "Проверить состояние Git",
     "init": "Сверить базу и файлы с Git",
@@ -3128,12 +3127,12 @@ GUIDE = """Первый запуск
   проверьте git diff и git status, сделайте коммит и снова выполните init.
 
 Если меняли и Git, и Конфигуратор
-  Сохраните правки Git в коммите. Введите С (compare), посмотрите разницу
+  Сохраните правки Git в коммите. Введите 4 (compare), посмотрите разницу
   и выберите файлы из 1С. Проверьте результат в GitHub Desktop. Выполните
   init, когда база, файлы и коммит совпадут.
   У каждой базы свой исходный коммит. Для смены базы выберите её заново."""
 DETAILS = {
-    "menu": "Выберите проект или найдите базу через Б. 10 — запуск скрипта, 11 — смена проекта.",
+    "menu": "Выберите проект или найдите базу через Б. 11 — запуск скрипта, 12 — смена проекта.",
     "bases": "Выберите id из списка для status или откройте menu, чтобы добавить базу.",
     "status": "Работает без запуска 1С. При первом запуске перейдите к init. Если есть изменения в Git, откройте plan.",
     "init": "Начните с тестовой копии. При совпадении сохранится .sync/state.json. Далее выполните status и plan.",
@@ -3146,9 +3145,9 @@ DETAILS = {
                "Меняются только рабочие файлы. Проверьте результат в GitHub Desktop перед коммитом.",
 }
 EXAMPLES = {
-    "menu": "menu --project '@helpdesk'",
+    "menu": "menu --project '@myBase'",
     "bases": "bases --json",
-    "status": 'status demo --project "@helpdesk" --json',
+    "status": 'status demo --project "@myBase" --json',
     "init": 'init demo --dump-dir "Снимок XML"',
     "plan": "plan demo --json",
     "load": "load demo",
@@ -3202,7 +3201,7 @@ def add_hub_commands(subparsers: Any, project_help: str) -> None:
                          ("relink", "Исправить путь после переноса."), ("remove", "Забыть только ссылку на проект.")):
         sub = action(actions, verb, prompt)
         if verb != "scan":
-            sub.add_argument("alias", metavar="ИМЯ", help="короткое имя, например demo")
+            sub.add_argument("alias", metavar="ИМЯ", help="короткое имя, например myBase")
         if verb != "remove":
             sub.add_argument("path", metavar="ПУТЬ", help="папка проекта или общая папка для поиска")
 
@@ -3220,7 +3219,7 @@ def add_hub_commands(subparsers: Any, project_help: str) -> None:
     settings = section("settings", "Показать или сохранить общие пути.", 'settings --skills-dir "Навыки 1С"')
     settings.add_argument("--skills-dir", metavar="ПАПКА", help="общая папка cc-1c-skills, - для сброса")
     settings.add_argument("--v8path", metavar="ПУТЬ", help="общий путь к платформе, - для сброса")
-    run = section("run", "Открыть задачу для явно заданной базы.", "run cf demo --project '@helpdesk'")
+    run = section("run", "Открыть задачу для явно заданной базы.", "run cf demo --project '@myBase'")
     run.add_argument("tool", metavar="СКРИПТ", help="имя из tools, например xml, cf или dt")
     run.add_argument("database", metavar="БАЗА", help="обязательный id, имя или псевдоним базы")
     run.add_argument("--project", default=argparse.SUPPRESS, metavar="ПУТЬ", help=project_help)
@@ -3265,7 +3264,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "\n  Все проекты: 1c-sync projects     Все базы: 1c-sync search"
                            "\n  Скрипты: 1c-sync tools     Общие пути: 1c-sync settings"
                            "\n  Подробности по команде: 1c-sync load --help")
-    project_help = "папка Git-проекта с XML или @имя из каталога, например @helpdesk"
+    project_help = "папка Git-проекта с XML или @имя из каталога, например @myBase"
     parser.add_argument("--project", metavar="ПУТЬ", help=project_help)
     subparsers = parser.add_subparsers(dest="command", title="Команды", metavar="КОМАНДА")
     add_hub_commands(subparsers, project_help)

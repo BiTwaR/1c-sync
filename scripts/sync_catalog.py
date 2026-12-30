@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from unicodedata import normalize
 
 
@@ -161,15 +161,21 @@ class Catalog:
             lock.rmdir()
 
 
-def discover(directory: Path) -> Iterator[Path]:
+def discover(directory: Path, *, on_visit: Callable[[Path], None] | None = None) -> Iterator[Path]:
     """Ищем локальные настройки без перехода по ссылкам и чтения файлов баз."""
     directory = directory.expanduser().resolve()
     if not directory.is_dir():
         raise CatalogError(f"Укажите папку с проектами: {directory}")
-    for parent, directories, files in os.walk(directory):
+    home = Path.home().resolve()
+    skipped = {".git", ".sync", ".venv", "node_modules", "__pycache__", ".cache", ".trash"}
+    # При поиске из домашней папки обходим стороной системные данные и кэши.
+    # Путь внутри Library или AppData можно указать явно.
+    home_services = {"win32": {"appdata"}, "darwin": {"library"}}.get(sys.platform, set())
+    for parent, directories, files in os.walk(directory, followlinks=False):
         root = Path(parent)
-        directories[:] = sorted(name for name in directories
-                                if name.casefold() not in {".git", ".sync", ".venv", "node_modules", "__pycache__"}
-                                and not (root / name).is_symlink())
+        if on_visit:
+            on_visit(root)
+        excluded = skipped | home_services if root == home else skipped
+        directories[:] = sorted(name for name in directories if name.casefold() not in excluded)
         if ".v8-project.json" in files and not (root / ".v8-project.json").is_symlink():
             yield root

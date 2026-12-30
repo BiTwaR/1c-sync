@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Callable, Iterable
 from unicodedata import normalize
 from xml.etree import ElementTree as ET
@@ -1168,26 +1169,44 @@ def status_command(root: Path, database: dict[str, Any], args: argparse.Namespac
     if args.json:
         print_json(result)
         return 0
-    print(f"База: {result['database']}  {result['infobase']}\nВетка: {result['branch']}")
-    print(f"HEAD: {result['head']} {result['head_subject']}")
-    print(f"Последний синхронизированный коммит: {result['base'] or 'нет состояния'}")
     pending = result["pending"]
-    print(f"Ожидают загрузки: {pending if pending is not None else 'не определено'}")
     changes = result["working_tree_changes"]
-    print(f"Незакоммиченные изменения: {'есть' if changes else 'нет'}")
-    print(f"Незакоммиченные изменения в {result['configSrc']}: {'есть' if result['config_dirty'] else 'нет'}")
+    interactive = getattr(args, "interactive", False)
+    if interactive:
+        field("База", f"[{result['database']}]  {result['infobase']}")
+        field("Ветка", result["branch"])
+        field("HEAD", result["head"])
+        ui_line(result["head_subject"], 4, style="2")
+        field("Сверка с 1С", result["base"] or "ещё не проводилась")
+        section("Изменения")
+        field("К загрузке", str(pending) if pending is not None else "нужна сверка")
+        field("Без коммита", "есть изменения" if changes else "нет изменений")
+        field("Правки XML", f"{'есть' if result['config_dirty'] else 'нет'}  ·  {result['configSrc']}")
+    else:
+        print(f"База: {result['database']}  {result['infobase']}\nВетка: {result['branch']}")
+        print(f"HEAD: {result['head']} {result['head_subject']}")
+        print(f"Последний синхронизированный коммит: {result['base'] or 'нет состояния'}")
+        print(f"Ожидают загрузки: {pending if pending is not None else 'не определено'}")
+        print(f"Незакоммиченные изменения: {'есть' if changes else 'нет'}")
+        print(f"Незакоммиченные изменения в {result['configSrc']}: {'есть' if result['config_dirty'] else 'нет'}")
     for change in changes:
         print(f"  {change['status']} {' -> '.join(change['paths'])}")
     for warning in result["warnings"]:
         print(f"Внимание: {warning}")
+    advice = None
     if result["config_dirty"]:
-        print("Проверьте git diff и git status. Сохраните нужные изменения в коммите перед обменом.")
+        advice = "Проверьте git diff и git status. Сохраните нужные изменения в коммите перед обменом."
     elif not result["compatible"]:
-        print(f"Начните со сверки init {result['database']}. При совпадении сохранится исходный коммит.")
+        advice = f"Начните со сверки init {result['database']}. При совпадении сохранится исходный коммит."
     elif pending:
-        print(f"Далее выполните plan {result['database']}, чтобы увидеть состав загрузки из Git.")
+        advice = f"Далее выполните plan {result['database']}, чтобы увидеть состав загрузки из Git."
     elif pending == 0:
-        print(f"Если работали в Конфигураторе, посмотрите изменения через dump {result['database']}.")
+        advice = f"Если работали в Конфигураторе, посмотрите изменения через dump {result['database']}."
+    if advice and interactive:
+        print()
+        ui_line(advice, style="1")
+    elif advice:
+        print(advice)
     return 0
 
 
@@ -1729,8 +1748,109 @@ def project_summaries(data: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
+# Оформление меню. Для перенаправленных потоков и старых консолей Windows — простой текст.
+def ui_width() -> int:
+    return max(28, min(88, shutil.get_terminal_size().columns - 2))
+
+
+def styled(value: str, style: str) -> str:
+    if (not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.getenv("TERM") == "dumb"
+            or (os.name == "nt" and not any(os.getenv(key) for key in ("WT_SESSION", "ANSICON", "TERM")))):
+        return value
+    return f"\033[{style}m{value}\033[0m"
+
+
+def heading(title: str) -> None:
+    print()
+    if len(title) + 16 <= ui_width():
+        print(f"  {styled('1c-sync', '1;36')}   /   {styled(title, '1')}")
+    else:
+        print("  " + styled("1c-sync", "1;36"))
+        ui_line(title, style="1")
+    print("  " + styled("─" * (ui_width() - 3), "2"))
+
+
+def section(title: str) -> None:
+    print()
+    ui_line(title, style="1;36")
+
+
+def ui_line(text: str, indent: int = 2, *, prefix: str = "", style: str = "") -> None:
+    """По возможности переносим по пробелам и границам папок, сохраняя имена файлов."""
+    width = ui_width()
+    start = " " * indent + prefix
+    if len(start) > width // 2:
+        print(start.rstrip())
+        start = " " * (indent + 2)
+    available = width - len(start)
+    while text:
+        cut = available
+        if len(text) > available:
+            boundary = max(text.rfind(char, 0, available) for char in " /\\")
+            if boundary > 0:
+                cut = boundary + 1
+        line = start + text[:cut].rstrip()
+        print(styled(line, style) if style else line)
+        text = text[cut:].lstrip()
+        start = " " * len(start)
+
+
+def field(name: str, value: str | Path, *, highlight: bool = False) -> None:
+    label = (name + ": ").ljust(16 if ui_width() >= 58 else 14)
+    ui_line(str(value), prefix=label, style="1" if highlight else "")
+
+
+def option(key: int | str, label: str, *, command: str = "") -> None:
+    prefix = f"{key!s:>2}   "
+    if command:
+        width = min(40, ui_width() - len(command) - 8)
+        if len(label) < width:
+            label = label.ljust(width) + command
+        else:
+            label = f"{label}  ({command})"
+    if len(prefix) + len(label) + 2 <= ui_width():
+        print(f"  {styled(prefix, '1;36')}{label}")
+    else:
+        ui_line(label, prefix=prefix)
+
+
+def actions(*items: tuple[int | str, str]) -> None:
+    """При достаточной ширине размещаем короткие действия в две колонки."""
+    half = (len(items) + 1) // 2
+    column = (ui_width() - 2) // 2
+    if column < 32 or any(len(title) + 8 > column for _, title in items):
+        for key, title in items:
+            option(key, title)
+        return
+    for index, (key, title) in enumerate(items[:half]):
+        left = f"  {styled(f'{key!s:>2}', '1;36')}   {title:<{column - 5}}"
+        if index + half < len(items):
+            other, label = items[index + half]
+            left += f"{styled(f'{other!s:>2}', '1;36')}   {label}"
+        print(left.rstrip())
+
+
+def prompt(label: str) -> str:
+    """Пустая строка отделяет ввод от меню. При вводе из файла эха терминала нет."""
+    print()
+    if len(label) + 6 > ui_width():
+        ui_line(label, style="1")
+        label = ""
+    answer = input("  " + (styled(label, "1") + "  " if label else "") + "> ").strip()
+    if not sys.stdin.isatty():
+        print()
+    return answer
+
+
+def menu_help(text: str) -> None:
+    for block in text.split("\n\n"):
+        title, _, lines = block.partition("\n")
+        section(title)
+        ui_line(" ".join(lines.split()), 4)
+
+
 def display_projects(entries: list[dict[str, Any]]) -> None:
-    print("\nМои проекты")
+    heading("Мои проекты")
     if not entries:
         print("  Укажите папку Git-проекта или найдите проекты с уже настроенными базами.")
     for number, item in enumerate(entries, 1):
@@ -1739,13 +1859,16 @@ def display_projects(entries: list[dict[str, Any]]) -> None:
             date = item.get("lastOpened")
             stamp = datetime.fromisoformat(date).astimezone().strftime("%d.%m.%Y %H:%M") if date else "ещё не открывали"
             info = f"баз: {item['count']}  |  {item['branch']}  |  {stamp}"
-        print(f"  {number}. @{item['id']}   {info}\n     {item['path']}")
+        print()
+        option(number, f"@{item['id']}")
+        ui_line(str(info), 7, style="2")
+        ui_line(item["path"], 7)
 
 
-def scan_projects(directory: Path) -> list[dict[str, Any]]:
+def scan_projects(directory: Path, *, on_visit: Callable[[Path], None] | None = None) -> list[dict[str, Any]]:
     data = local_catalog().read()
     rows = []
-    for root in catalog.discover(directory):
+    for root in catalog.discover(directory, on_visit=on_visit):
         if not (root / ".git").exists():
             continue
         try:
@@ -1787,9 +1910,12 @@ def database_search(query: str) -> dict[str, Any]:
 def print_matches(result: dict[str, Any]) -> None:
     for problem in result["problems"]:
         print(f"Проверьте @{problem['project']}: {problem['error']}", file=sys.stderr)
+    heading("Результаты поиска")
     for index, item in enumerate(result["databases"], 1):
-        print(f"  {index}. @{item['project']}  |  {item['name']}  [{item['id']}]")
-        print(f"     {item['infobase']}  |  XML: {item['configSrc'] or '?'}")
+        print()
+        option(index, f"{item['name']}  [{item['id']}]   ·   @{item['project']}")
+        ui_line(item["infobase"], 7)
+        ui_line(item["configSrc"] or "?", 7, prefix="XML: ", style="2")
     if not result["databases"]:
         print("Баз по запросу нет. Проверьте имя, адрес и список подключённых проектов.")
 
@@ -1842,11 +1968,17 @@ def choose_project() -> Path | None:
         project = git_project(directory)
         if (project / ".v8-project.json").is_file():
             return project
-    print("Для начала нужна папка проекта с XML-выгрузкой, сохранённой в Git.")
-    print("Например, если XML лежит в Мой проект/src/cf, выберите Мой проект.")
-    print(f"Текущая папка: {directory}")
+    heading("Первый запуск")
+    print()
+    ui_line("Укажите путь к папке Git-проекта с XML. Если исходники в Учёт/src/cf, выберите папку Учёт.")
+    print()
+    field("Текущая папка", directory)
     while True:
-        answer = input("Путь к проекту [Enter — текущая папка, 0 — выход]: ").strip()
+        section("Другие действия")
+        option("*", "Найти проекты в общей папке")
+        option("!", "Настроить скрипты и платформу")
+        option(0, "Выйти")
+        answer = prompt("Путь к проекту или действие [Enter — текущая папка]")
         if answer in {"*", "!"}:
             try:
                 if answer == "!":
@@ -1918,16 +2050,19 @@ def address(root: Path, db: dict[str, Any]) -> str:
     return str(configured_path(root, db["path"]))
 
 
-def show_database(root: Path, db: dict[str, Any], *, draft: bool = False) -> None:
+def show_database(root: Path, db: dict[str, Any], *, draft: bool = False, relative_xml: bool = False) -> None:
     label = "Проверьте параметры базы" if draft else "Активная база"
-    print(f"{label}: {db.get('name') or db['id']}  [{db['id']}]")
-    print(f"Адрес 1С: {address(root, db)}")
+    name = db.get("name") or db["id"]
+    title = f"{name}   [{db['id']}]" if name != db["id"] else f"[{db['id']}]"
+    field(label, title, highlight=True)
+    field("Адрес 1С", address(root, db))
     if db.get("configSrc"):
-        print(f"Исходники XML: {config_source(root, db)}")
+        source = config_source(root, db)
+        field("Исходники XML", source.relative_to(root) if relative_xml else source)
     else:
-        print("Укажите папку XML (configSrc) в настройках базы.")
+        ui_line("Укажите папку XML (configSrc) в настройках базы.")
     if db.get("v8path"):
-        print(f"Платформа: {db['v8path']}")
+        field("Платформа", db["v8path"])
 
 
 def list_bases(root: Path, project: dict[str, Any], as_json: bool = False) -> int:
@@ -1942,11 +2077,15 @@ def list_bases(root: Path, project: dict[str, Any], as_json: bool = False) -> in
     if as_json:
         print_json({"project": str(root), "default": project.get("default"), "databases": entries})
         return 0
-    print(f"Проект: {root}")
+    heading("Выбор базы")
+    field("Проект", root)
     for index, entry in enumerate(entries, 1):
-        default = " (по умолчанию)" if entry["id"] == project.get("default") else ""
-        print(f"  {index}. {entry['name'] or entry['id']}  [{entry['id']}]{default}")
-        print(f"     {entry['infobase']}  |  XML: {entry['configSrc'] or 'укажите в настройках'}")
+        default = "  ·  по умолчанию" if entry["id"] == project.get("default") else ""
+        print()
+        title = f"{entry['name']}  [{entry['id']}]" if entry["name"] else f"[{entry['id']}]"
+        option(index, title + default)
+        ui_line(entry["infobase"], 7)
+        ui_line(entry["configSrc"] or "укажите в настройках", 7, prefix="XML: ", style="2")
     if not entries:
         print("Баз пока нет. Откройте menu и добавьте первую базу.")
     return 0
@@ -1959,7 +2098,7 @@ class CancelSetup(Exception):
 def ask(label: str, default: str = "", *, required: bool = False) -> str:
     while True:
         hint = f" [{default}]" if default else ""
-        value = input(f"{label}{hint}: ").strip()
+        value = prompt(label + hint)
         if value == ":q":
             raise CancelSetup
         if not value:
@@ -1990,7 +2129,8 @@ def ask_path(root: Path, label: str, default: str, filename: str) -> str:
 
 
 def advanced_fields(root: Path, db: dict[str, Any]) -> None:
-    print("Enter сохраняет значение, знак - очищает поле. Пути считаются от папки проекта.")
+    section("Дополнительные параметры")
+    ui_line("Enter сохраняет значение, знак - очищает поле. Пути считаются от папки проекта.")
     for key, label in (("aliases", "Псевдонимы через запятую"),
                        ("branches", "Ветки через запятую, например main, feature/*")):
         values = ask(label, ", ".join(db.get(key, [])))
@@ -2029,7 +2169,8 @@ def advanced_fields(root: Path, db: dict[str, Any]) -> None:
 
 def edit_database(root: Path, project: dict[str, Any], active: str | None = None) -> str | None:
     """Сформировать черновик, не трогая неизвестные поля реестра и состояние других баз."""
-    print("\nНастройка базы. Enter принимает предложенное значение. :q отменяет настройку.")
+    heading("Настройка базы" if active else "Новая база")
+    ui_line("Enter принимает предложенное значение. Для отмены введите :q.")
     entries = project["databases"].copy()
     if active:
         index = next(i for i, db in enumerate(entries) if db["id"] == active)
@@ -2074,14 +2215,16 @@ def edit_database(root: Path, project: dict[str, Any], active: str | None = None
         updated["default"] = db["id"]
     elif project.get("default") != db["id"] and ask_yes("Сделать базой по умолчанию для команд без id"):
         updated["default"] = db["id"]
-    print(f"\nПроект: {root}")
+    section("Перед сохранением")
+    field("Проект", root)
     show_database(root, {**db, "v8path": db.get("v8path") or project.get("v8path")}, draft=True)
     if db.get("aliases"):
-        print("Псевдонимы: " + ", ".join(db["aliases"]))
+        field("Псевдонимы", ", ".join(db["aliases"]))
     if db.get("branches"):
-        print("Ветки Git: " + ", ".join(db["branches"]))
-    print(f"По умолчанию для команд: {updated.get('default') or 'не задано'}")
-    print("Сохранить параметры в .v8-project.json и локально исключить его и .sync/ из Git?")
+        field("Ветки Git", ", ".join(db["branches"]))
+    field("По умолчанию", updated.get("default") or "не задано")
+    print()
+    ui_line("Сохранить параметры в .v8-project.json и локально исключить его и .sync/ из Git?")
     if not ask_yes("Сохранить"):
         raise CancelSetup
     save_project(root, project, updated)
@@ -2092,7 +2235,7 @@ def edit_database(root: Path, project: dict[str, Any], active: str | None = None
 def pick_database(root: Path, project: dict[str, Any]) -> str | None:
     list_bases(root, project)
     while True:
-        answer = input("Номер, id, имя или псевдоним базы [:п — проекты, 0 — выход]: ").strip()
+        answer = prompt("Номер или имя базы  ·  :п — проекты  ·  0 — выход")
         if answer.casefold() in {":п", ":p", ":projects"}:
             return ""
         if answer == "0":
@@ -2121,11 +2264,15 @@ def tool_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def print_tools(data: dict[str, Any]) -> None:
-    print("Скрипты для выбранной базы")
+    heading("Скрипты и выгрузки")
     for number, item in enumerate(tool_entries(data), 1):
-        print(f"  {number}. {item['name']}  [{item['id']}]")
+        if number == 1:
+            section("Выгрузки 1С")
+        if number == len(EXPORTS) + 1:
+            section("Мои скрипты")
+        option(number, f"{item['name']}  [{item['id']}]")
         if "path" in item:
-            print(f"     {item['path']}")
+            ui_line(item["path"], 7, style="2")
 
 
 def change_tool(name: str, path: str | None, title: str | None = None) -> None:
@@ -2165,8 +2312,10 @@ def configure_tools(skills: str | None, platform: str | None) -> dict[str, Any]:
 
 def settings_menu() -> None:
     current = configure_tools(None, None)
-    print(f"Общие настройки на компьютере: {current['catalog']}")
-    print("Enter оставляет значение, знак - включает автоматический поиск. :q — отмена.")
+    heading("Общие настройки")
+    field("Параметры", current["catalog"])
+    print()
+    ui_line("Enter оставляет значение, знак - включает автоматический поиск. :q — отмена.")
     skills = unquote_path(ask("Папка с навыками 1С", current["skillsDir"] or ""))
     platform = unquote_path(ask("Общая платформа 1С", current["v8path"] or ""))
     if ask_yes("Сохранить общие пути"):
@@ -2217,7 +2366,7 @@ def launch_tool(root: Path, db: dict[str, Any], project: dict[str, Any], item: d
             print(f"Результат сохранится в новой папке {root / '.sync/exports'}.")
     if interactive:
         phrase = f"да {db['id']}"
-        execute = input(f"Для запуска введите «{phrase}» [Enter — отмена]: ").strip() == phrase
+        execute = prompt(f"Для запуска введите «{phrase}» [Enter — отмена]") == phrase
     if not execute:
         if as_json:
             print_json({**payload, "executed": False})
@@ -2259,8 +2408,14 @@ def tools_menu(root: Path | None = None, database: dict[str, Any] | None = None,
         data = local_catalog().read()
         items = tool_entries(data)
         print_tools(data)
-        print(f"Папка для личных скриптов: {local_catalog().directory / 'scripts'}")
-        print("  +  Подключить свой .py    -  Убрать из списка    П  Общие пути    0  Назад")
+        if database is not None:
+            print()
+            field("База", f"{database.get('name') or database['id']}  [{database['id']}]")
+            field("Адрес 1С", address(root, database))
+        section("Управление")
+        actions(("+", "Подключить .py"), ("-", "Убрать из списка"), ("П", "Общие пути"), (0, "Назад"))
+        print()
+        field("Мои скрипты", local_catalog().directory / "scripts")
         choice = ask("Скрипт или действие")
         if choice == "0":
             return
@@ -2287,11 +2442,14 @@ def tools_menu(root: Path | None = None, database: dict[str, Any] | None = None,
 def confirm_exchange(root: Path, database: dict[str, Any], args: argparse.Namespace,
                      plan: dict[str, Any], preview: dict[str, bytes], effect: str) -> bool:
     """Применять только просмотренный набор изменений к показанной базе."""
-    print(f"\n{effect}.")
+    heading("Подтверждение записи")
+    ui_line(effect + ".", style="1;33")
+    print()
     show_database(root, database)
-    print(f"Ветка: {plan['branch']}  |  Коммит: {plan['head']}")
+    field("Ветка", plan["branch"])
+    field("Коммит", plan["head"])
     phrase = f"да {database['id']}"
-    if input(f"Для записи введите «{phrase}» [Enter — отмена]: ").strip() != phrase:
+    if prompt(f"Для записи введите «{phrase}» [Enter — отмена]") != phrase:
         print("Запись отменена.")
         return False
     print("Повторная проверка перед записью…")
@@ -2316,14 +2474,16 @@ def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any]
     args.skills_dir = skills
     args.project_snapshot = project
     args.interactive = True
-    print(f"\n{command} — {TITLES[command]}")
+    heading(f"{MENU_LABELS[command]}   ({command})")
+    ui_line(TITLES[command])
+    print()
     if command == "init":
-        print("Сверка прочитает основную конфигурацию 1С и при совпадении запишет локальную точку отсчёта.")
+        ui_line("Сверка прочитает основную конфигурацию 1С и при совпадении запишет локальную точку отсчёта.")
         if not ask_yes("Начать сверку"):
             print("Сверка отменена.")
             return
     if command in {"load", "dump"}:
-        print("Предварительный просмотр. Платформа выгрузит конфигурацию во временную папку.")
+        ui_line("Предварительный просмотр. Платформа выгрузит конфигурацию во временную папку.")
     operation = sync_operation(root) if command in {"init", "load", "dump"} else nullcontext()
     with operation:
         if read_project(root) != project:
@@ -2338,19 +2498,22 @@ def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any]
 
 
 def show_guide(skills: Path | None) -> None:
-    print(GUIDE)
-    print("\nПроверка установки. Подключение к базе для неё не требуется.")
-    print(f"Python {sys.version.split()[0]}   |   Git: {shutil.which('git')}")
+    heading("Порядок работы")
+    menu_help(GUIDE)
+    section("Проверка установки")
+    field("Python", sys.version.split()[0])
+    field("Git", shutil.which("git") or "Установите Git")
     for name, purpose in (("db-dump-xml", "сверка и просмотр"), ("db-load-git", "анализ удалений"),
                           ("db-load-xml", "частичная запись"), ("db-dump-cf", "объединение и CF"),
                           ("db-dump-dt", "выгрузка всей базы в DT")):
         try:
             path = skill_script(name, skills)
-            print(f"  {name} ({purpose}) — {path}")
+            field(name, f"{purpose}  ·  {path}")
         except SyncError:
-            print(f"  {name} ({purpose}) — укажите папку навыков: menu --skills-dir «путь»")
-    print("Пункт 10 → П сохраняет общие пути к платформе и скриптам. Пункт 8 — параметры одной базы.")
-    print("11 открывает каталог проектов. Введите Б в каталоге или 12 в проекте для поиска базы по адресу.")
+            field(name, f"{purpose}  ·  укажите папку навыков через menu --skills-dir «путь»")
+    section("Навигация")
+    ui_line("Пункт 10 → П сохраняет общие пути к платформе и скриптам. Пункт 8 открывает настройки базы.")
+    ui_line("11 открывает каталог проектов. Введите Б в каталоге или 12 в проекте для поиска базы по адресу.")
 
 
 def numbered_item(entries: list[Any], value: str) -> Any:
@@ -2372,28 +2535,73 @@ def connect_project(folder: Path) -> Path:
     return root
 
 
-def scan_menu() -> Path | None:
-    base = Path(unquote_path(ask("В какой папке искать .v8-project.json", str(Path.cwd()))))
-    found = scan_projects(base)
+def scan_menu() -> None:
+    heading("Поиск проектов")
+    print()
+    ui_line("Укажите общую папку с проектами, например ~/Documents/Проекты 1С.")
+    ui_line("Точка (.) — искать в текущей папке. Enter — вернуться без поиска.")
+    field("Текущая папка", Path.cwd())
+    answer = ask("В какой папке искать .v8-project.json")
+    if not answer:
+        return
+    base = configured_path(Path.cwd(), unquote_path(answer))
+    home = Path.home().resolve()
+    if base == home or base in home.parents or base == base.parent:
+        ui_line(f"Поиск во всех подпапках {base} может занять много времени.", style="1;33")
+        if not ask_yes("Искать здесь"):
+            return
+
+    visited = 0
+    last_update = time.monotonic()
+
+    def progress(folder: Path) -> None:
+        nonlocal visited, last_update
+        visited += 1
+        now = time.monotonic()
+        if now - last_update >= 1:
+            label = f"  Проверено папок: {visited}  ·  "
+            width = ui_width()
+            path = str(folder)
+            if len(label) + len(path) > width:
+                path = "…" + path[-max(1, width - len(label) - 1):]
+            if sys.stdout.isatty():
+                print("\r" + (label + path).ljust(width), end="", flush=True)
+            else:
+                print(label + path, flush=True)
+            last_update = now
+
+    print()
+    ui_line("Ctrl+C — остановить поиск и вернуться в меню.")
+    ui_line(f"Ищу проекты в {base}…")
+    sys.stdout.flush()
+    try:
+        found = scan_projects(base, on_visit=progress)
+    except KeyboardInterrupt:
+        print(f"\nПоиск остановлен. Проверено папок: {visited}.")
+        return
+    print(f"\n  Поиск завершён. Проверено папок: {visited}.")
     if not found:
-        print("Настроенные Git-проекты не найдены. Укажите путь к проекту, чтобы создать настройки.")
-        return None
+        ui_line("Настроенные Git-проекты не найдены. Укажите путь к проекту, чтобы создать настройки.")
+        return
+    section("Найденные проекты")
     for index, row in enumerate(found, 1):
         info = row.get("error") or (f"@{row['id']}" if row.get("id") else f"баз: {row['count']}")
-        print(f"  {index}. {row['path']}  |  {info}")
+        print()
+        option(index, row["path"])
+        ui_line(info, 7, style="2")
     selected = ask("Номера через запятую, * — все доступные, Enter — назад")
     if not selected:
-        return None
+        return
     choices = found if selected == "*" else [numbered_item(found, value.strip()) for value in selected.split(",")]
     if not all(choices):
         raise SyncError("Проверьте номера найденных проектов.")
     for row in choices:
         if not row.get("error") and not row.get("id"):
             connect_project(Path(row["path"]))
-    return None
 
 
 def search_menu() -> tuple[Path, str] | None:
+    heading("Поиск по всем базам")
     text = ask("Имя базы, псевдоним или часть адреса [Enter — все базы]")
     result = database_search(text)
     print_matches(result)
@@ -2418,9 +2626,11 @@ def project_hub(skills: Path | None) -> tuple[Path, str | None] | None:
     while True:
         entries = project_summaries(local_catalog().read())
         display_projects(entries)
-        print("  +  Подключить проект      С  Найти проекты в папке")
-        print("  Б  Поиск по всем базам    П  Исправить путь     -  Убрать из списка")
-        print("  И  Скрипты и настройки    9  Помощь             0  Выход")
+        section("Открыть")
+        actions(("+", "Подключить проект"), ("С", "Найти проекты в папке"),
+                ("Б", "Поиск по всем базам"), ("И", "Скрипты и настройки"))
+        section("Управление")
+        actions(("П", "Исправить путь"), ("-", "Убрать из списка"), (9, "Помощь"), (0, "Выход"))
         choice = ask("Номер, @имя или действие")
         value = choice.casefold()
         if value in ("0", "выход", "exit"):
@@ -2463,13 +2673,11 @@ def project_hub(skills: Path | None) -> tuple[Path, str | None] | None:
 
 
 def interactive_menu(parser: argparse.ArgumentParser, directory: str | None, skills: Path | None) -> int:
-    print("1c-sync  |  Проекты и базы 1С")
     store = local_catalog()
     root = project_argument(directory) if directory else None
     if root is None and (Path.cwd() / ".v8-project.json").is_file() and len(store.read()["projects"]) < 2:
         root = git_project(Path.cwd())
     if root is None and not store.read()["projects"]:
-        print("Первый запуск. Введите путь к проекту, * для поиска папок или ! для настройки скриптов.")
         root = choose_project()
         if root is None and not store.read()["projects"]:
             return 0
@@ -2493,26 +2701,60 @@ def interactive_menu(parser: argparse.ArgumentParser, directory: str | None, ski
         directory, root = None, None
 
 
+def exchange_menu(root: Path, alias: str, database: dict[str, Any]) -> str:
+    heading("Обмен с 1С")
+    field("Проект", f"@{alias}   ·   ветка {git_branch(root)}")
+    field("Папка проекта", root)
+    print()
+    try:
+        show_database(root, database, relative_xml=True)
+        state = database_state(root, database["id"])
+        if not state:
+            hint = "Начните с проверки состояния (1), затем выполните сверку (2)."
+        elif any(state.get(k) and state[k] != v for k, v in target(root, database).items()):
+            hint = "Адрес или папка XML изменились. Проведите новую сверку (2)."
+        else:
+            hint = f"Сверка с {state['commit'][:12]}. Для изменений Git начните с плана (3)."
+        print()
+        ui_line(hint, style="1")
+    except (AppError, OSError, UnicodeError) as error:
+        print(f"Проверьте настройки базы (8) и локальное состояние. {error}", file=sys.stderr)
+
+    section("Сверка и обмен")
+    for number, command in MENU_NUMBERS.items():
+        option(number, MENU_LABELS[command], command=command)
+    section("Управление")
+    actions((6, "Сменить базу"), (7, "Добавить базу"), (8, "Настроить базу"), (9, "Порядок работы"),
+            (10, "Скрипты и выгрузки"), (11, "Сменить проект"), (12, "Поиск по всем базам"), (0, "Выход"))
+    return prompt("Номер или команда").casefold()
+
+
 def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | None, active: str | None) -> bool:
     """Вернуть True для перехода к каталогу, False для завершения сеанса."""
     project = project_settings(root)
     alias = None
+    after_operation = False
     while True:
         latest = project_settings(root)
         if latest != project:
-            if project is not None:
-                print("Файл проекта изменился. Проверьте выбор базы.")
+            print("Файл проекта изменился. Проверьте выбор базы.")
             project, active = latest, None
+            after_operation = False
         entries = project["databases"]
         if entries and alias is None:
             alias = remember_open(root)
-            print(f"Проект @{alias}: {root}")
+
         try:
             if not entries:
-                print("\nСначала добавьте тестовую базу для сверки с исходниками Git.")
-                print("11  Сменить проект    10  Скрипты и настройки")
-                print("1  Добавить базу    9  Порядок работы и проверка установки    0  Выход")
-                choice = input("Выберите пункт: ").strip()
+                heading("Подключение базы")
+                field("Проект", root)
+                section("Начните с тестовой копии для сверки с Git")
+                option(1, "Добавить базу")
+                option(9, "Порядок работы и проверка установки")
+                option(10, "Скрипты и настройки")
+                option(11, "Сменить проект")
+                option(0, "Выход")
+                choice = prompt("Выберите пункт")
                 if choice == "0":
                     return False
                 if choice == "9":
@@ -2524,7 +2766,7 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                     tools_menu()
                     continue
                 if choice != "1":
-                    print("Введите 1, 9 или 0.")
+                    print("Выберите один из пунктов меню.")
                     continue
                 active = edit_database(root, project)
                 project = read_project(root)
@@ -2534,24 +2776,16 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 if not active:
                     return active == ""
             database = select_database(root, project, active)
-            print(f"\nПроект @{alias}: {root}  |  Ветка: {git_branch(root)}")
-            try:
-                show_database(root, database)
-                state = database_state(root, active)
-                if not state:
-                    print("Первый обмен. Сначала проверьте состояние (1), затем выполните сверку (2).")
-                elif any(state.get(k) and state[k] != v for k, v in target(root, database).items()):
-                    print("Адрес или папка XML изменились. Проведите новую сверку (2).")
-                else:
-                    print(f"Последняя сверка: {state['commit'][:12]}. Для изменений Git начните с плана (3).")
-            except (AppError, OSError, UnicodeError) as error:
-                print(f"Проверьте настройки базы (8) и локальное состояние. {error}", file=sys.stderr)
-            for number, command in enumerate(COMMANDS, 1):
-                print(f"  {number}  {command:<7} {TITLES[command]}")
-            print("  6  Сменить базу     7  Добавить базу     8  Настроить активную базу")
-            print("  9  Порядок работы    10  Скрипты для базы     11  Сменить проект")
-            print("  12  Поиск по всем базам     0  Выход")
-            choice = input("Номер или команда: ").strip().casefold()
+            if after_operation:
+                # Оставляем результат на экране и принимаем следующую команду без лишнего Enter.
+                print()
+                ui_line(f"@{alias}   /   база [{active}]", style="1;36")
+                choice = prompt("Enter — меню   ·   0 — выход   ·   или номер действия").casefold()
+                after_operation = False
+                if not choice:
+                    continue
+            else:
+                choice = exchange_menu(root, alias, database)
             if choice in {"0", "выход", "exit"}:
                 return False
             if choice == "10":
@@ -2574,11 +2808,13 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 project = read_project(root)
             elif choice in {"9", "help", "?"}:
                 show_guide(skills)
+                after_operation = True
             else:
                 command = MENU_NUMBERS.get(choice, choice)
                 if command not in COMMANDS:
                     print("Введите номер от 0 до 12 или название команды, например plan.")
                     continue
+                after_operation = True
                 menu_operation(root, database, project, parser, command, skills)
         except CancelSetup:
             print("Настройка отменена.")
@@ -2591,6 +2827,13 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
 COMMANDS = {"status": status_command, "init": init_command, "plan": plan_command,
             "load": load_command, "dump": dump_command}
 MENU_NUMBERS = {str(index): command for index, command in enumerate(COMMANDS, 1)}
+MENU_LABELS = {
+    "status": "Проверить состояние Git",
+    "init": "Сверить базу и файлы с Git",
+    "plan": "Посмотреть план изменений",
+    "load": "Git → Конфигуратор",
+    "dump": "Конфигуратор → файлы проекта",
+}
 TITLES = {
     "menu": "Выбрать проект и базу, открыть меню обмена и общие скрипты.",
     "bases": "Показать базы проекта и их адреса без подключения к 1С.",

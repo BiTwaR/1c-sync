@@ -385,6 +385,59 @@ class CatalogTests(GitRepositoryTestCase):
         self.assertNotIn("other", self.saved())
         self.assertNotIn("SRV-01", self.saved())
 
+    def test_search_enter_returns_before_traversal_and_home_requires_explicit_consent(self):
+        project = self.second_project().rename(self.empty_cwd / "Вложенный проект")
+        with patch.dict(os.environ, HOME=str(self.empty_cwd), USERPROFILE=str(self.empty_cwd)):
+            for path in ("", ".", "~", str(self.empty_cwd.parent)):
+                with self.subTest(path=path):
+                    replies = ["*", path, "0"] if not path else ["*", path, "", "0"]
+                    result = self.cli("menu", cwd=self.empty_cwd, answers=replies)
+                    self.assertEqual("Искать здесь" in result.stdout, bool(path))
+                    self.assertNotIn("Ищу проекты", result.stdout)
+                    self.assertNotIn(project.name, result.stdout)
+                    self.assertIn("Путь к проекту", result.stdout.split(".v8-project.json")[-1])
+                    self.assertFalse(self.store.path.exists())
+            confirmed = self.cli("menu", cwd=self.empty_cwd, answers=["*", ".", "да", "", "0"])
+            self.assertIn("Поиск завершён", confirmed.stdout)
+            self.assertIn(project.name, confirmed.stdout)
+            self.assertFalse(self.store.path.exists())
+
+    def test_search_skips_home_services_but_allows_an_explicit_subfolder(self):
+        for system, service in (("darwin", "Library"), ("win32", "AppData"), ("linux", ".cache")):
+            home = self.empty_cwd / system
+            project = home / "Документы" / "Проекты 1С"
+            project.mkdir(parents=True)
+            (project / ".v8-project.json").touch()
+            with self.subTest(system=system), patch.object(Path, "home", return_value=home), \
+                    patch.object(sys, "platform", system):
+                folder = home / service / "Кэш"
+                folder.mkdir(parents=True)
+                (folder / ".v8-project.json").touch()
+                visited = []
+                discover = sync["catalog"].discover
+                self.assertEqual(list(discover(home, on_visit=visited.append)), [project])
+                self.assertIn(project, visited)
+                self.assertNotIn(folder.parent, visited)
+                self.assertEqual(list(discover(folder.parent)), [folder])
+
+    def test_search_progress_and_interrupt_return_to_menu_without_registering_partial_results(self):
+        output = io.StringIO()
+
+        def interrupted(directory, *, on_visit):
+            on_visit(directory)
+            yield directory
+            raise KeyboardInterrupt
+
+        with patch.object(sync["catalog"], "discover", interrupted), \
+                patch.object(sync["time"], "monotonic", side_effect=[0, 1.5]), \
+                patch("builtins.input", return_value=str(self.root)), redirect_stdout(output):
+            sync["scan_menu"]()
+        self.assertIn("Ctrl+C", output.getvalue())
+        self.assertIn("Проверено папок: 1", output.getvalue())
+        self.assertIn("Поиск остановлен", output.getvalue())
+        self.assertNotIn("Найденные проекты", output.getvalue())
+        self.assertFalse(self.store.path.exists())
+
     def test_scan_is_read_only_then_connect_only_selected_projects(self):
         second = self.second_project()
         third = self.profile / "Учебный проект"
@@ -680,6 +733,40 @@ class MenuTests(GitRepositoryTestCase):
     def setUp(self):
         super().setUp()
         self.settings = self.root / ".v8-project.json"
+
+    def test_menu_groups_actions_and_keeps_results_visible_until_enter(self):
+        with patch.dict(os.environ, COLUMNS="80"):
+            result = self.cli("menu", answers=["test", "1", "", "status", "0"])
+        self.assertEqual(result.stdout.count("Сверка и обмен"), 2)
+        self.assertEqual(result.stdout.count("HEAD:"), 2)
+        self.assertIn("Активная база", result.stdout)
+        self.assertIn("Исходники XML", result.stdout)
+        self.assertIn("\n\n  Управление\n", result.stdout)
+        self.assertIn("Git → Конфигуратор", result.stdout)
+        self.assertIn("Конфигуратор → файлы проекта", result.stdout)
+        self.assertNotIn("\033[", result.stdout)
+        self.assertNotIn("Введите номер от", result.stdout)
+        self.assertNotIn("Сверка и обмен", result.stdout.rsplit("HEAD:", 1)[-1])
+        self.assertIn("Enter — меню", result.stdout.rsplit("HEAD:", 1)[-1])
+
+    def test_narrow_menu_wraps_paths_and_switches_to_a_single_column(self):
+        self.project["databases"][0]["path"] = "Копия базы для сверки/Учебная база"
+        self.settings.write_text(json.dumps(self.project), encoding="utf-8")
+        with patch.dict(os.environ, COLUMNS="42"):
+            result = self.cli("menu", answers=["test", "0"])
+        self.assertIn("Учебная база", result.stdout)
+        self.assertTrue(all(len(line) <= 42 for line in result.stdout.splitlines()), result.stdout)
+        self.assertFalse(any("Сменить базу" in line and "Скрипты" in line for line in result.stdout.splitlines()))
+        self.assertNotIn("\033[", result.stdout)
+
+    def test_no_color_disables_terminal_styling(self):
+        output = io.StringIO()
+        with patch.object(output, "isatty", return_value=True), patch.dict(os.environ, NO_COLOR="1"), \
+                redirect_stdout(output):
+            sync["heading"]("Поиск проектов")
+            sync["option"](1, "Пункт меню")
+        self.assertIn("Поиск проектов", output.getvalue())
+        self.assertNotIn("\033[", output.getvalue())
 
     def test_first_start_add_file_and_server_switch_and_select_by_branch(self):
         self.settings.unlink()

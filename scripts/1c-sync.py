@@ -3047,7 +3047,7 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 # Оставляем результат на экране и принимаем следующую команду без лишнего Enter.
                 print()
                 ui_line(f"@{alias}   /   база [{active}]", style="1;36")
-                choice = prompt("Enter — меню   ·   4 — сравнить   ·   номер действия   ·   0 — выход").casefold()
+                choice = prompt("Enter — меню   ·   0 — выход").casefold()
                 after_operation = False
                 if not choice:
                     continue

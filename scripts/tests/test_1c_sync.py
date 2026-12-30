@@ -760,6 +760,8 @@ class MenuTests(GitRepositoryTestCase):
         self.assertNotIn("Введите номер от", result.stdout)
         self.assertNotIn("Сверка и обмен", result.stdout.rsplit("HEAD:", 1)[-1])
         self.assertIn("Enter — меню", result.stdout.rsplit("HEAD:", 1)[-1])
+        self.assertNotIn("4 — сравнить", result.stdout.rsplit("HEAD:", 1)[-1])
+        self.assertNotIn("номер действия", result.stdout.rsplit("HEAD:", 1)[-1])
 
     def test_narrow_menu_wraps_paths_and_switches_to_a_single_column(self):
         self.project["databases"][0]["path"] = "Копия базы для сверки/Учебная база"

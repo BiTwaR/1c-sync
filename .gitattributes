@@ -1,5 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 /1c-sync text eol=lf
+/templates/post-commit text eol=lf
 *.command text eol=lf
 *.cmd text eol=crlf

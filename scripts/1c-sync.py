@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager, ExitStack, nullcontext, redirect_stdout
 from datetime import datetime
+from difflib import unified_diff
 import errno
 from fnmatch import fnmatchcase
 from itertools import islice
@@ -37,7 +38,7 @@ IGNORED_FILES = {SERVICE_FILE, ".DS_Store"}
 CONFIGURATION = "Configuration.xml"
 SUPPORT_FILE = "ParentConfigurations.bin"
 STATE_VERSION = 1
-TOOL_VERSION = "1c-sync/1.3"
+TOOL_VERSION = "1c-sync/1.4"
 
 
 AppError = catalog.CatalogError if catalog else RuntimeError
@@ -1179,14 +1180,14 @@ def status_command(root: Path, database: dict[str, Any], args: argparse.Namespac
         ui_line(result["head_subject"], 4, style="2")
         field("Сверка с 1С", result["base"] or "ещё не проводилась")
         section("Изменения")
-        field("К загрузке", str(pending) if pending is not None else "нужна сверка")
+        field("Правки Git", str(pending) if pending is not None else "нужна сверка")
         field("Без коммита", "есть изменения" if changes else "нет изменений")
         field("Правки XML", f"{'есть' if result['config_dirty'] else 'нет'}  ·  {result['configSrc']}")
     else:
         print(f"База: {result['database']}  {result['infobase']}\nВетка: {result['branch']}")
         print(f"HEAD: {result['head']} {result['head_subject']}")
         print(f"Последний синхронизированный коммит: {result['base'] or 'нет состояния'}")
-        print(f"Ожидают загрузки: {pending if pending is not None else 'не определено'}")
+        print(f"Изменения Git с последней сверки: {pending if pending is not None else 'не определено'}")
         print(f"Незакоммиченные изменения: {'есть' if changes else 'нет'}")
         print(f"Незакоммиченные изменения в {result['configSrc']}: {'есть' if result['config_dirty'] else 'нет'}")
     for change in changes:
@@ -1324,6 +1325,13 @@ def plan_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
         print_json(plan)
     else:
         print_change_plan(plan)
+        if plan["config_dirty"]:
+            print("Сначала сохраните локальные изменения конфигурации в коммите и повторите план.")
+        elif plan["count"]:
+            print("Если правили и в Конфигураторе, выберите С (compare) для сравнения и выбора файлов.")
+            print("Если меняли только Git, проверьте загрузку через 4 (load).")
+        else:
+            print("Если работали в Конфигураторе, выберите 5 (dump) для просмотра выгрузки.")
     return 0
 
 
@@ -1613,10 +1621,266 @@ def apply_dump(source: Path, current: dict[str, Path], exported: dict[str, bytes
             shutil.rmtree(temporary)
 
 
+def compare_versions(base: dict[str, bytes], head: dict[str, bytes],
+                     exported: dict[str, bytes]) -> list[dict[str, str]]:
+    """Два независимых набора правок от точки сверки и результат выбора версии 1С."""
+    def changes(before: dict[str, bytes], after: dict[str, bytes], *, defaults: bool = True) -> dict[str, str]:
+        diff = compare_trees(before, after, platform_defaults=defaults)
+        return {name: action for action, paths in diff.items() for name in paths}
+
+    database = changes(base, exported)
+    git = {} if base is head else changes(base, head, defaults=False)
+    transfer = database if base is head else changes(head, exported)
+    entries = []
+    for name in git.keys() | database.keys() | transfer.keys():
+        if name not in transfer:
+            kind = "same"
+        elif name not in git:
+            kind = "database_only"
+        elif name not in database:
+            kind = "git_only"
+        else:
+            kind = "conflict"
+        entries.append({"path": name, "kind": kind, "git": git.get(name, "unchanged"),
+                        "database": database.get(name, "unchanged"), "take": transfer.get(name, "unchanged")})
+    return sorted(entries, key=lambda entry: (COMPARISON_ORDER.index(entry["kind"]), entry["path"]))
+
+
+def text_difference(name: str, before: bytes | None, after: bytes | None, left: str, right: str) -> str:
+    def lines(content: bytes | None) -> list[str]:
+        data = comparable(name, content or b"")
+        if b"\0" in data:
+            raise ValueError
+        return data.decode("utf-8-sig").splitlines(keepends=True)
+
+    try:
+        old, new = lines(before), lines(after)
+    except ValueError:
+        def size(data):
+            return f"{len(data)} байт" if data is not None else "отсутствует"
+        return f"{name} — двоичный файл. {left}: {size(before)}, {right}: {size(after)}."
+    diff = unified_diff(old, new, f"{left}/{name}", f"{right}/{name}")
+    return "\n".join(line.rstrip("\n") for line in diff) or f"{name} — изменилось наличие файла или кодировка."
+
+
+def merge_text(name: str, base: bytes, head: bytes, exported: bytes) -> bytes:
+    """Трёхстороннее слияние в изоляции. Результат с конфликтами никогда не записывается."""
+    versions = [comparable(name, data) for data in (head, base, exported)]
+    if any(b"\0" in data for data in versions):
+        raise SyncError(f"{name} — двоичный файл. Выберите одну версию целиком.")
+    with tempfile.TemporaryDirectory(prefix="1c-sync-merge-") as folder:
+        for label, content in zip(("head", "base", "export"), versions):
+            try:
+                content.decode("utf-8-sig")
+            except UnicodeDecodeError as error:
+                raise SyncError(f"Файл {name} не в UTF-8. Выберите версию целиком.") from error
+            (Path(folder) / label).write_bytes(content)
+        result = subprocess.run(["git", "merge-file", "-p", "head", "base", "export"], cwd=folder,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if result.returncode:
+        if 0 < result.returncode < 128:
+            raise SyncError(f"Конфликт строк в {name}. Выберите версию целиком или пропустите файл.")
+        raise SyncError(f"Не удалось объединить {name}. " + result.stderr.decode(errors="replace").strip())
+    merged = result.stdout
+    if head.startswith(b"\xef\xbb\xbf") and not merged.startswith(b"\xef\xbb\xbf"):
+        merged = b"\xef\xbb\xbf" + merged
+    if b"\r\n" in head and b"\r\n" not in merged and b"\n" not in head.replace(b"\r\n", b""):
+        merged = merged.replace(b"\n", b"\r\n")
+    if name.lower().endswith(".xml"):
+        try:
+            ET.fromstring(merged)
+        except ET.ParseError as error:
+            raise SyncError(f"После объединения {name} получился некорректный XML: {error}") from error
+    return merged
+
+
+def selected_config(base: dict[str, bytes], head: dict[str, bytes], exported: dict[str, bytes],
+                    files: list[dict[str, str]], take: list[str], merge: list[str]) -> dict[str, bytes]:
+    """Менять только точные пути из просмотренного списка, включая явный выбор удаления."""
+    available = {entry["path"]: entry["kind"] for entry in files if entry["kind"] != "same"}
+    result = head.copy()
+    seen = set()
+    merge_names = set(merge)
+    for name in take + merge:
+        if name not in available:
+            raise SyncError(f"В списке различий между Git и 1С нет файла {name}. Повторите compare.")
+        if name in seen:
+            raise SyncError(f"Файл выбран дважды: {name}. Укажите одну версию.")
+        seen.add(name)
+        if name in merge_names:
+            if available[name] != "conflict" or name not in base or name not in head or name not in exported:
+                raise SyncError(f"Для объединения {name} нужны правки существующего файла с обеих сторон.")
+            result[name] = merge_text(name, base[name], head[name], exported[name])
+        elif name in exported:
+            result[name] = exported[name]
+        else:
+            del result[name]
+    return result
+
+
+COMPARISON_GROUPS = {"database_only": "Только в 1С", "conflict": "Разные правки с обеих сторон",
+                     "git_only": "Только в Git", "same": "Одинаковые изменения в Git и 1С"}
+COMPARISON_ORDER = tuple(COMPARISON_GROUPS)
+
+
+def show_comparison(plan: dict[str, Any], files: list[dict[str, str]]) -> None:
+    print(f"База {plan['database']} · сверка {plan['base'][:12]} · Git {plan['branch']} {plan['head'][:12]}")
+    for warning in plan["warnings"]:
+        print(f"Внимание: {warning}")
+    actions = {"added": "добавить", "modified": "заменить", "deleted": "УДАЛИТЬ"}
+    for kind, title in COMPARISON_GROUPS.items():
+        group = [(i, f) for i, f in enumerate(files, 1) if f["kind"] == kind]
+        if not group:
+            continue
+        section(title)
+        for number, item in group:
+            action = actions.get(item["take"], "совпадает")
+            ui_line(f"{item['path']}  ·  {action}", prefix=f"{number}. ")
+    if not any(item["kind"] != "same" for item in files):
+        print("Git и 1С совпадают. Для подтверждения текущего коммита выполните init (2).")
+    else:
+        ui_line("Для каждого выбранного номера будет взята версия 1С. Остальные файлы сохранят версию Git.")
+        if CONFIGURATION in {item["path"] for item in files if item["kind"] != "same"}:
+            ui_line("Меняется состав или свойства конфигурации. Проверьте Configuration.xml "
+                    "вместе с XML объектов, их формами и модулями.", style="1;33")
+
+
+def choose_changes(files: list[dict[str, str]], base: dict[str, bytes], head: dict[str, bytes],
+                   exported: dict[str, bytes]) -> tuple[list[str], list[str]]:
+    section("Выбор файлов")
+    ui_line("д 1 — сравнить строки файла 1. Введите номера через пробел, чтобы взять файлы из 1С целиком.")
+    ui_line("б — все правки из группы «Только в 1С». +2 — объединить независимые правки текста в файле 2. "
+            "Можно сочетать, например б +2.")
+    ui_line("все — привести файлы к версии 1С, включая удаления и замену правок Git.", style="1;33")
+    while True:
+        answer = prompt("Номера или команда [Enter — отмена]").casefold()
+        if answer in {"", "0"}:
+            print("Выбор отменён.")
+            return [], []
+        if answer in {"все", "всё"}:
+            return [f["path"] for f in files if f["kind"] != "same"], []
+        detail = re.fullmatch(r"[дd]\s*(\d+)", answer)
+        if detail:
+            item = numbered_item(files, detail[1])
+            if not item:
+                print("Укажите номер из списка.")
+                continue
+            name = item["path"]
+            if item["git"] != "unchanged":
+                print(text_difference(name, base.get(name), head.get(name), "Сверка", "Git"))
+            if item["database"] != "unchanged":
+                print(text_difference(name, base.get(name), exported.get(name), "Сверка", "1С"))
+            continue
+        take, merge = [], []
+        for word in answer.replace(",", " ").split():
+            if word == "б":
+                take.extend(f["path"] for f in files if f["kind"] == "database_only")
+                continue
+            item = numbered_item(files, word.removeprefix("+"))
+            if not item or item["kind"] == "same":
+                print(f"Проверьте номер {word}. Выберите файл с различиями.")
+                break
+            (merge if word.startswith("+") else take).append(item["path"])
+        else:
+            if take or merge:
+                return take, merge
+            print("Выберите хотя бы один файл с различиями.")
+
+
+def compare_command(root: Path, database: dict[str, Any], args: argparse.Namespace,
+                    *, plan: dict[str, Any] | None = None) -> int:
+    """Сверить точку обмена, HEAD и свежую выгрузку. Назначение записи — только configSrc."""
+    interactive = getattr(args, "interactive", False)
+    take = [normalized_path(name) for name in getattr(args, "take", [])]
+    merge = [normalized_path(name) for name in getattr(args, "merge", [])]
+    if args.apply and not (take or merge):
+        raise SyncError("Для compare --apply выберите файлы через --take или --merge.")
+    if plan is None:
+        plan = pending_plan(root, database, args.rename_threshold)
+    source = plan["configSrc"]
+    head = committed_config(root, plan["head"], source)
+    clean_config_paths(root, plan, head)
+    base = head if plan["base"] == plan["head"] else committed_config(root, plan["base"], source)
+    exported = checked_dump(root, database, args.skills_dir)
+    clean_config_paths(root, plan, head)
+    files = compare_versions(base, head, exported)
+    different = any(f["kind"] != "same" for f in files)
+    if not args.json:
+        show_comparison(plan, files)
+    if interactive and not different:
+        return 0
+    while True:
+        if interactive:
+            take, merge = choose_changes(files, base, head, exported)
+            if not (take or merge):
+                return 0
+        try:
+            result = selected_config(base, head, exported, files, take, merge)
+            break
+        except SyncError as error:
+            if not interactive:
+                raise
+            print(error)
+    changes = compare_trees(head, result, platform_defaults=False)
+    remaining = compare_trees(result, exported)
+    if getattr(args, "diff", False):
+        for entry in files:
+            name = entry["path"]
+            if (take or merge) and name not in take and name not in merge:
+                continue
+            if entry["kind"] == "same":
+                continue
+            proposed = result if name in merge else exported
+            entry["diff"] = text_difference(name, head.get(name), proposed.get(name),
+                                            "Git", "Результат" if name in merge else "1С")
+            if not args.json:
+                print(entry["diff"])
+    if (take or merge) and not args.json:
+        section(f"Выбрано для записи в {source}")
+        print_tree_difference(changes)
+        if interactive:
+            for name in merge:
+                print(text_difference(name, head[name], result[name], "Git", "Объединено"))
+            if any(remaining.values()):
+                section("Останутся различия с 1С")
+                for names in remaining.values():
+                    for name in names:
+                        ui_line(name)
+            else:
+                print("После записи файлы проекта будут соответствовать выгрузке 1С.")
+    if interactive and any(changes.values()):
+        if not confirm_exchange(root, database, args, plan, exported, "Перенести выбранные изменения в файлы проекта"):
+            return 0
+        args.apply = True
+    applied = args.apply and any(changes.values())
+    if applied:
+        if not interactive:
+            recheck_exchange(root, database, args, plan, exported)
+        current = clean_config_paths(root, plan, head)
+        apply_dump(root / source, current, result, changes)
+    if args.json:
+        print_json({**{key: plan[key] for key in ("database", "branch", "base", "head", "configSrc", "warnings")},
+                    "files": files, "take": take, "merge": merge, "differences": changes, "remaining": remaining,
+                    "applied": applied, "preview": not args.apply})
+    elif applied:
+        print(f"Проверьте Changes в GitHub Desktop и создайте коммит в текущей ветке {plan['branch']}.")
+        if any(remaining.values()):
+            print("После выбора остаются различия с 1С. Для совпадения с базой в проекте понадобятся такие правки:")
+            print_tree_difference(remaining)
+        else:
+            print(f"После коммита выполните init {database['id']} (2), затем status (1).")
+    elif not interactive and different:
+        print("Предварительный просмотр. Используйте compare с --take ПУТЬ или --merge ПУТЬ, для записи добавьте --apply.")
+    return 0
+
+
 def dump_command(root: Path, database: dict[str, Any], args: argparse.Namespace) -> int:
     plan = pending_plan(root, database, args.rename_threshold)
     if plan["count"]:
-        raise SyncError(f"В HEAD есть незагруженные изменения конфигурации ({plan['count']}). Проверьте командой plan.")
+        if args.apply:
+            raise SyncError(f"В HEAD есть незагруженные изменения конфигурации ({plan['count']}). "
+                            f"Выберите файлы через compare {database['id']} (клавиша С в меню обмена).")
+        return compare_command(root, database, args, plan=plan)
     source = plan["configSrc"]
     head = committed_config(root, plan["head"], source)
     clean_config_paths(root, plan, head)
@@ -2453,6 +2717,12 @@ def confirm_exchange(root: Path, database: dict[str, Any], args: argparse.Namesp
         print("Запись отменена.")
         return False
     print("Повторная проверка перед записью…")
+    recheck_exchange(root, database, args, plan, preview)
+    return True
+
+
+def recheck_exchange(root: Path, database: dict[str, Any], args: argparse.Namespace,
+                     plan: dict[str, Any], preview: dict[str, bytes]) -> None:
     if read_project(root) != args.project_snapshot or target(root, database) != {
             key: plan[key] for key in ("configSrc", "infobase")}:
         raise SyncError("Настройки изменились. Проверьте проект и заново выберите базу.")
@@ -2465,7 +2735,6 @@ def confirm_exchange(root: Path, database: dict[str, Any], args: argparse.Namesp
         raise SyncError("Выгрузка 1С изменилась после просмотра. Проверьте различия и повторите просмотр.")
     if read_project(root) != args.project_snapshot:
         raise SyncError("Настройки изменились при проверке. Выберите базу заново.")
-    return True
 
 
 def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any],
@@ -2482,19 +2751,17 @@ def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any]
         if not ask_yes("Начать сверку"):
             print("Сверка отменена.")
             return
-    if command in {"load", "dump"}:
+    if command in {"load", "dump", "compare"}:
         ui_line("Предварительный просмотр. Платформа выгрузит конфигурацию во временную папку.")
-    operation = sync_operation(root) if command in {"init", "load", "dump"} else nullcontext()
+    operation = sync_operation(root) if command in {"init", "load", "dump", "compare"} else nullcontext()
     with operation:
         if read_project(root) != project:
             raise SyncError("Настройки изменились. Заново выберите базу.")
         result = COMMANDS[command](root, database, args)
     if result == 1:
-        print("Сохраните обе версии отдельно и сравните файлы. Проверьте адрес базы, ветку и точку сверки.")
+        print("Проверьте адрес базы, ветку и точку сверки. Для сравнения с 1С выберите С (compare).")
     elif command == "init":
         print("Далее проверьте состояние (1) и посмотрите план (3).")
-    elif command == "plan":
-        print("Для проверки базы перед загрузкой выберите 4. Для сравнения с правками в 1С выберите 5.")
 
 
 def show_guide(skills: Path | None) -> None:
@@ -2721,12 +2988,12 @@ def exchange_menu(root: Path, alias: str, database: dict[str, Any]) -> str:
         print(f"Проверьте настройки базы (8) и локальное состояние. {error}", file=sys.stderr)
 
     section("Сверка и обмен")
-    for number, command in MENU_NUMBERS.items():
-        option(number, MENU_LABELS[command], command=command)
+    for key, command in MENU_KEYS.items():
+        option(key, MENU_LABELS[command], command=command)
     section("Управление")
     actions((6, "Сменить базу"), (7, "Добавить базу"), (8, "Настроить базу"), (9, "Порядок работы"),
             (10, "Скрипты и выгрузки"), (11, "Сменить проект"), (12, "Поиск по всем базам"), (0, "Выход"))
-    return prompt("Номер или команда").casefold()
+    return prompt("Номер, клавиша или команда").casefold()
 
 
 def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | None, active: str | None) -> bool:
@@ -2780,7 +3047,7 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 # Оставляем результат на экране и принимаем следующую команду без лишнего Enter.
                 print()
                 ui_line(f"@{alias}   /   база [{active}]", style="1;36")
-                choice = prompt("Enter — меню   ·   0 — выход   ·   или номер действия").casefold()
+                choice = prompt("Enter — меню   ·   С — сравнить   ·   номер действия   ·   0 — выход").casefold()
                 after_operation = False
                 if not choice:
                     continue
@@ -2810,9 +3077,9 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
                 show_guide(skills)
                 after_operation = True
             else:
-                command = MENU_NUMBERS.get(choice, choice)
+                command = MENU_SHORTCUTS.get(choice, choice)
                 if command not in COMMANDS:
-                    print("Введите номер от 0 до 12 или название команды, например plan.")
+                    print("Введите номер, С для сравнения или название команды, например plan.")
                     continue
                 after_operation = True
                 menu_operation(root, database, project, parser, command, skills)
@@ -2825,12 +3092,15 @@ def project_menu(parser: argparse.ArgumentParser, root: Path, skills: Path | Non
 
 # Подсказки общие для меню и командной строки.
 COMMANDS = {"status": status_command, "init": init_command, "plan": plan_command,
-            "load": load_command, "dump": dump_command}
-MENU_NUMBERS = {str(index): command for index, command in enumerate(COMMANDS, 1)}
+            "compare": compare_command, "load": load_command, "dump": dump_command}
+MENU_KEYS = {"1": "status", "2": "init", "3": "plan", "С": "compare", "4": "load", "5": "dump"}
+MENU_SHORTCUTS = {key.casefold(): command for key, command in MENU_KEYS.items()}
+MENU_SHORTCUTS.update({"c": "compare", "13": "compare"})  # Латинская раскладка и прежний номер.
 MENU_LABELS = {
     "status": "Проверить состояние Git",
     "init": "Сверить базу и файлы с Git",
     "plan": "Посмотреть план изменений",
+    "compare": "Сравнить Git и 1С, выбрать файлы",
     "load": "Git → Конфигуратор",
     "dump": "Конфигуратор → файлы проекта",
 }
@@ -2840,6 +3110,7 @@ TITLES = {
     "status": "Проверить ветку, последний обмен и локальные правки в Git.",
     "init": "Сверить 1С, файлы и последний коммит. При совпадении запомнить коммит.",
     "plan": "Посмотреть изменения Git для загрузки в 1С без обращения к базе.",
+    "compare": "Сравнить Git и 1С с последней сверкой. Перенести выбранные правки в файлы проекта.",
     "load": "Git → Конфигуратор. Сверить базу и показать план загрузки.",
     "dump": "Конфигуратор → файлы проекта. Показать изменения и удаления.",
 }
@@ -2856,20 +3127,23 @@ GUIDE = """Первый запуск
   dump покажет, какие файлы будут созданы, заменены или удалены. После записи
   проверьте git diff и git status, сделайте коммит и снова выполните init.
 
-При расхождении
-  Сверьте адрес, ветку и список файлов. Сохраните обе версии отдельно.
-  Разберите различия и повторите init, когда база, файлы и коммит совпадут.
+Если меняли и Git, и Конфигуратор
+  Сохраните правки Git в коммите. Введите С (compare), посмотрите разницу
+  и выберите файлы из 1С. Проверьте результат в GitHub Desktop. Выполните
+  init, когда база, файлы и коммит совпадут.
   У каждой базы свой исходный коммит. Для смены базы выберите её заново."""
 DETAILS = {
     "menu": "Выберите проект или найдите базу через Б. 10 — запуск скрипта, 11 — смена проекта.",
     "bases": "Выберите id из списка для status или откройте menu, чтобы добавить базу.",
     "status": "Работает без запуска 1С. При первом запуске перейдите к init. Если есть изменения в Git, откройте plan.",
     "init": "Начните с тестовой копии. При совпадении сохранится .sync/state.json. Далее выполните status и plan.",
-    "plan": "Сравнивает сохранённый коммит с HEAD. Локальные правки в план не входят. Далее проверьте load.",
+    "plan": "Сравнивает сохранённый коммит с HEAD. Если правили также в 1С, выполните compare.",
     "load": "Сначала выполните plan. Без --apply команда читает базу и показывает состав загрузки. "
             "С --apply меняет основную конфигурацию и сверяет результат. Обновление БД выполняется отдельно.",
-    "dump": "Без --apply команда читает базу во временную папку. С --apply заменяет файлы проекта и удаляет "
-            "отсутствующие в базе. Проверьте git diff, создайте коммит и повторите init.",
+    "dump": "При изменениях в Git открывает сравнение. Полный перенос с --apply доступен, когда в Git "
+            "нет ожидающих загрузки правок конфигурации. Для выбора файлов используйте compare.",
+    "compare": "По умолчанию просмотр. Для записи выберите файлы относительно configSrc и укажите --apply. "
+               "Меняются только рабочие файлы. Проверьте результат в GitHub Desktop перед коммитом.",
 }
 EXAMPLES = {
     "menu": "menu --project '@helpdesk'",
@@ -2879,6 +3153,7 @@ EXAMPLES = {
     "plan": "plan demo --json",
     "load": "load demo",
     "dump": "dump demo",
+    "compare": "compare demo --diff",
 }
 
 
@@ -3018,7 +3293,13 @@ def build_parser() -> argparse.ArgumentParser:
                              help="формат XML. Частичная загрузка поддерживает Hierarchical")
         if command == "plan":
             sub.add_argument("--list-file", type=Path, metavar="ФАЙЛ", help="создать новый список для db-load-xml -ListFile")
-        if command in {"load", "dump"}:
+        if command == "compare":
+            sub.add_argument("--diff", action="store_true", help="показать различия строк в текстовых файлах")
+            sub.add_argument("--take", action="append", default=[], metavar="ФАЙЛ",
+                             help="взять версию 1С целиком, включая удаление. Повторите для каждого файла")
+            sub.add_argument("--merge", action="append", default=[], metavar="ФАЙЛ",
+                             help="объединить независимые правки текста из Git и 1С. Можно повторять")
+        if command in {"load", "dump", "compare"}:
             effect = "загрузить в Конфигуратор" if command == "load" else "перенести изменения в файлы проекта"
             sub.add_argument("--apply", action="store_true", help=f"{effect} сразу, без вопроса. По умолчанию просмотр")
     return parser
@@ -3045,7 +3326,8 @@ def main(argv: list[str] | None = None) -> int:
                                execute=args.execute, as_json=args.json)
         if args.command == "bases":
             return list_bases(root, read_project(root), args.json)
-        database = resolve_database(root, args.database)
+        args.project_snapshot = read_project(root)
+        database = select_database(root, args.project_snapshot, args.database)
         writes = args.command == "init" or getattr(args, "apply", False)
         with sync_operation(root) if writes else nullcontext():
             if writes and resolve_database(root, args.database) != database:

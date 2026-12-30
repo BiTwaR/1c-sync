@@ -744,6 +744,9 @@ class MenuTests(GitRepositoryTestCase):
         self.assertIn("\n\n  Управление\n", result.stdout)
         self.assertIn("Git → Конфигуратор", result.stdout)
         self.assertIn("Конфигуратор → файлы проекта", result.stdout)
+        shortcuts = [line.split()[0] for line in result.stdout.splitlines()
+                     if line.endswith((" status", " init", " plan", " compare", " load", " dump"))]
+        self.assertEqual(shortcuts, ["1", "2", "3", "С", "4", "5"] * 2)
         self.assertNotIn("\033[", result.stdout)
         self.assertNotIn("Введите номер от", result.stdout)
         self.assertNotIn("Сверка и обмен", result.stdout.rsplit("HEAD:", 1)[-1])
@@ -1662,6 +1665,249 @@ for name in names:
                 self.assertIn("Catalogs/Local.xml", result.stderr)
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_optional_post_commit_syncs_only_selected_base_when_xml_matches(self):
+        hooks = self.root / ".git/hooks"
+        hooks.mkdir(exist_ok=True)
+        hook = hooks / "post-commit"
+        shutil.copyfile(SCRIPT.parents[1] / "templates/post-commit", hook)
+        hook.chmod(0o755)
+        self.git("config", "--local", "core.hooksPath", str(hooks))
+        app = SCRIPT.parents[1] / ("1c-sync.cmd" if os.name == "nt" else "1c-sync")
+        self.git("config", "--local", "onecsync.executable", str(app))
+        self.git("config", "--local", "onecsync.database", "test")
+        self.git("config", "--local", "onecsync.initFor", "src/cf")
+        self.git("switch", "-qc", "feature/different-default")
+
+        def commit(file, data):
+            self.write(file, data)
+            self.git("add", "--", file)
+            result = subprocess.run(["git", "commit", "-qm", "test post-commit"], cwd=self.root, timeout=30,
+                                    capture_output=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(self.git("rev-parse", "HEAD"), result.stderr + result.stdout)
+            self.assertIn("test", result.stderr + result.stdout)
+
+        fake = self.root / "skills/db-dump-xml/scripts/db-dump-xml.py"
+        with patch.dict(os.environ, CC_1C_SKILL_DB_DUMP_XML=str(fake)):
+            commit("README.md", b"no XML changes")
+            self.assertEqual(self.calls(), [])
+            self.assertEqual(self.state_path.read_bytes(), self.before_state)
+            commit("src/cf/Catalogs/Old.xml", b"only in Git\n")
+            self.assertEqual(self.calls(), ["dump"])
+            self.assertEqual(self.state_path.read_bytes(), self.before_state)
+            self.write("base/configuration/Catalogs/Old.xml", b"from designer\n")
+            commit("src/cf/Catalogs/Old.xml", b"from designer\n")
+            self.assertEqual(self.calls(), ["dump", "dump"])
+            self.assertEqual(sync["database_state"](self.root, "test")["commit"], self.git("rev-parse", "HEAD"))
+            self.assertIsNone(sync["database_state"](self.root, "other"))
+            self.git("config", "--local", "onecsync.initFor", "always")
+            commit("README.md", b"full check")
+            self.assertEqual(self.calls(), ["dump"] * 3)
+            self.git("config", "--local", "--unset", "onecsync.initFor")
+            commit("src/cf/Changed.xml", b"status only")
+            self.assertEqual(self.calls(), ["dump"] * 3)
+
+    def test_compare_shortcut_accepts_both_layouts_after_plan_and_in_menu(self):
+        reviewed = self.menu("C", "с", "c", "С", "13", "compare")
+        self.assertNotIn("Ошибка:", reviewed.stderr)
+        self.assertEqual(self.calls(), ["dump"] * 6)
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_compare_full_export_after_deleted_branch_then_local_commit_and_init(self):
+        self.git("switch", "-qc", "test/sync")
+        module = "CommonModules/Помощник/Ext/Module.bsl"
+        self.write(f"src/cf/{module}", b"// SYNC-TEST-1\n")
+        self.write(f"base/configuration/{module}", b"// SYNC-TEST-1\n")
+        self.git("add", "src/cf")
+        self.git("commit", "-qm", "test comment")
+        old = self.git("rev-parse", "HEAD")
+        sync["save_database_state"](self.root, "test", {"commit": old, "branch": "test/sync"})
+        self.git("switch", "-q", "main")
+        self.git("branch", "-D", "test/sync")
+        self.write("base/configuration/Catalogs/Old.xml", b"from designer\n")
+        self.write("base/configuration/Catalogs/New.xml", b"new in designer\n")
+        (self.root / "base/configuration/binary.bin").unlink()
+        self.write("base/configuration/ConfigDumpInfo.xml", b"private")
+        before = self.state_path.read_bytes()
+        result = self.menu("3", "с", "д 1", "все", "да test")
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertIn("С (compare)", result.stdout)
+        self.assertNotIn("5 (dump) для просмотра выгрузки", result.stdout)
+        self.assertIn("test/sync", result.stdout)
+        self.assertIn("Ветка", result.stdout)
+        self.assertIn("УДАЛИТЬ", result.stdout)
+        self.assertIn("После коммита", result.stdout)
+        self.assertEqual(self.calls(), ["dump", "dump"])
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.first)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertEqual((self.root / "src/cf/ConfigDumpInfo.xml").read_bytes(), b"initial")
+        self.assertEqual(sync["tree_files"](self.root / "src/cf"), sync["tree_files"](self.root / "base/configuration"))
+        self.git("add", "src/cf")
+        self.git("commit", "-qm", "designer changes")
+        self.assertTrue(json.loads(self.command("init", "--json").stdout)["matched"])
+        status = json.loads(self.cli("status", "test", "--json").stdout)
+        self.assertEqual(status["pending"], 0)
+        self.assertEqual(status["warnings"], [])
+
+    def test_compare_preview_and_selection_preserve_git_only_change(self):
+        head = self.commit_object_change()
+        self.write("base/configuration/Note.bsl", b"// new\n")
+        self.write("base/configuration/Other.xml", b"added")
+        self.write("base/configuration/Configuration.xml", b"<MD><Configuration name='test'/></MD>\n")
+        preview = json.loads(self.command("compare", "--json", "--diff").stdout)
+        self.assertEqual(preview["base"], self.first)
+        self.assertEqual(preview["head"], head)
+        self.assertFalse(preview["applied"])
+        files = {f["path"]: f for f in preview["files"]}
+        self.assertEqual(files["Catalogs/Old.xml"]["kind"], "git_only")
+        self.assertEqual(files["Note.bsl"]["kind"], "database_only")
+        self.assertIn("+// new", files["Note.bsl"]["diff"])
+        self.assertFalse(self.git("status", "--porcelain", "--", "src/cf"))
+        result = json.loads(self.command("compare", "--take", "Note.bsl", "--apply", "--json").stdout)
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["differences"]["added"], ["Note.bsl"])
+        self.assertEqual((self.root / "src/cf/Note.bsl").read_bytes(), b"// new\n")
+        self.assertFalse((self.root / "src/cf/Other.xml").exists())
+        self.assertEqual((self.root / "src/cf/Catalogs/Old.xml").read_bytes(), b"new content\n")
+        self.assertEqual((self.root / "src/cf/Configuration.xml").read_bytes(), b"<MD><Configuration/></MD>\n")
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+        self.assertEqual(self.calls(), ["dump"] * 3)
+
+    def test_compare_via_dump_when_git_is_ahead_needs_explicit_selection(self):
+        self.commit_object_change()
+        self.write("base/configuration/New.xml", b"changed in 1C")
+        result = self.menu("5", "д 2", "б", "да other", "5", "б", "да test")
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertIn("Только в Git", result.stdout)
+        self.assertIn("Только в 1С", result.stdout)
+        self.assertIn("-Old content", result.stdout)
+        self.assertIn("Запись отменена", result.stdout)
+        self.assertIn("остаются различия", result.stdout)
+        self.assertIn("Catalogs/Old.xml", result.stdout.split("остаются различия")[-1])
+        self.assertEqual(self.calls(), ["dump"] * 3)
+        self.assertEqual((self.root / "src/cf/New.xml").read_bytes(), b"changed in 1C")
+        self.assertEqual((self.root / "src/cf/Catalogs/Old.xml").read_bytes(), b"new content\n")
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_compare_merges_independent_edits_in_one_module_and_preserves_encoding(self):
+        name = "CommonModules/Test/Ext/Module.bsl"
+        baseline = "// SYNC-TEST-1\nА = 1;\nБ = 2;\nВ = 3;\nГ = 4;\n"
+        self.write("src/cf/" + name, baseline.encode())
+        self.git("add", "src/cf")
+        self.git("commit", "-qm", "base module")
+        self.save_base(self.git("rev-parse", "HEAD"))
+        before = self.state_path.read_bytes()
+        git = baseline.split("\n", 1)[1].replace("\n", "\r\n")
+        self.write("src/cf/" + name, git.encode("utf-8-sig"))
+        self.git("add", "src/cf")
+        self.git("commit", "-qm", "remove test comment")
+        self.write("base/configuration/" + name, baseline.replace("Г = 4", "Г = 5").encode())
+        result = self.menu("13", "д 1", "+1", "да test")
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertIn("-// SYNC-TEST-1", result.stdout)
+        self.assertIn("+Г = 5", result.stdout)
+        self.assertEqual((self.root / "src/cf" / name).read_bytes(), git.replace("Г = 4", "Г = 5").encode("utf-8-sig"))
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertEqual(self.calls(), ["dump", "dump"])
+
+    def test_compare_rejects_overlapping_edits_until_a_side_is_selected(self):
+        self.commit_object_change()
+        self.write("base/configuration/Catalogs/Old.xml", b"other content\n")
+        self.write("base/configuration/Unrelated.xml", b"another change")
+        name = "Catalogs/Old.xml"
+        conflict = self.command("compare", "--take", "Unrelated.xml", "--merge", name, "--apply", code=2)
+        self.assertIn("Конфликт строк", conflict.stderr)
+        self.assertFalse(self.git("status", "--porcelain", "--", "src/cf"))
+        preview = json.loads(self.command("dump", "--json").stdout)
+        self.assertEqual({entry["path"]: entry["kind"] for entry in preview["files"]}[name], "conflict")
+        result = self.command("compare", "--take", name, "--apply", "--json")
+        self.assertEqual(json.loads(result.stdout)["differences"]["modified"], [name])
+        self.assertEqual((self.root / "src/cf" / name).read_bytes(), b"other content\n")
+        self.assertFalse((self.root / "src/cf/Unrelated.xml").exists())
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_compare_rejects_invalid_selection_and_changed_local_files(self):
+        self.command("compare", "--apply", code=2)
+        self.assertEqual(self.calls(), [])
+        self.write("base/configuration/Note.bsl", b"from designer")
+        for choice in (["--take", "../README.md"], ["--take", "Note.bsl", "--merge", "Note.bsl"],
+                       ["--take", "ConfigDumpInfo.xml"], ["--merge", "Note.bsl"]):
+            with self.subTest(choice=choice):
+                self.command("compare", *choice, "--apply", code=2)
+                self.assertFalse(self.git("status", "--porcelain", "--", "src/cf"))
+        self.write("src/cf/Catalogs/Old.xml", b"uncommitted")
+        result = self.command("compare", "--take", "Note.bsl", "--apply", code=2)
+        self.assertIn("Old.xml", result.stderr)
+        self.assertEqual(self.calls(), ["dump"] * 4)
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_compare_unchanged_results_cancel_and_recheck_before_apply(self):
+        self.commit_object_change()
+        self.write("base/configuration/Catalogs/Old.xml", b"\xef\xbb\xbfnew content\r\n")
+        (self.root / "base/configuration/binary.bin").unlink()
+        report = json.loads(self.command("compare", "--json").stdout)
+        self.assertEqual(report["files"][0]["take"], "deleted")
+        self.assertEqual(report["files"][1]["kind"], "same")
+        self.menu("13", "", "13", "1", "")
+        self.assertTrue((self.root / "src/cf/binary.bin").is_file())
+        fake = self.root / "skills/db-dump-xml/scripts/db-dump-xml.py"
+        with fake.open("ab") as script:
+            script.write(b"\n(base / 'configuration/Changed.xml').write_bytes(b'drift')\n")
+        result = self.menu("13", "1", "да test")
+        self.assertIn("изменилась", result.stderr)
+        self.assertTrue((self.root / "src/cf/binary.bin").is_file())
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_compare_conflict_retries_without_another_preview_or_partial_write(self):
+        self.commit_object_change()
+        self.write("base/configuration/Catalogs/Old.xml", b"conflicting text")
+        self.write("base/configuration/New.xml", b"new")
+        result = self.menu("13", "б +2", "д 2", "1", "да test")
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertIn("Конфликт строк", result.stdout)
+        self.assertIn("+conflicting text", result.stdout)
+        self.assertEqual((self.root / "src/cf/Catalogs/Old.xml").read_bytes(), b"new content\n")
+        self.assertEqual((self.root / "src/cf/New.xml").read_bytes(), b"new")
+        self.assertEqual(self.calls(), ["dump", "dump"])
+
+    def test_compare_blocks_malformed_combined_xml_and_binary_merges(self):
+        base = b"<root>\n<item>\n<name/>\n<value/>\n</item>\n</root>\n"
+        with self.assertRaisesRegex(sync["SyncError"], "XML"):
+            sync["merge_text"]("file.xml", base, base.replace(b"<item>", b"<item/>"),
+                               base.replace(b"</item>", b"</item2>"))
+        with self.assertRaisesRegex(sync["SyncError"], "двоичный"):
+            sync["merge_text"]("file.bin", b"\x00", b"new", b"other")
+
+    def test_compare_skips_database_on_dirty_config_and_unknown_baseline(self):
+        self.write("src/cf/Work.bsl", b"uncommitted")
+        self.assertIn("Work.bsl", self.command("compare", code=2).stderr)
+        (self.root / "src/cf/Work.bsl").unlink()
+        self.save_base("a" * 40)
+        self.assertIn("init", self.command("compare", code=2).stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_compare_unchanged_head_and_1c_after_same_change_suggests_init(self):
+        self.commit_object_change()
+        self.write("base/configuration/Catalogs/Old.xml", b"new content\n")
+        reviewed = self.menu("13")
+        self.assertIn("init (2)", reviewed.stdout)
+        self.assertNotIn("Для записи введите", reviewed.stdout)
+        self.assertEqual(self.calls(), ["dump"])
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_compare_plan_guidance_without_git_changes_or_with_dirty_tree(self):
+        plan = self.menu("3")
+        self.assertIn("5 (dump)", plan.stdout)
+        self.assertNotIn("С (compare)", plan.stdout)
+        self.commit_object_change()
+        self.write("src/cf/Unsaved.xml", b"working")
+        dirty = self.menu("3")
+        self.assertNotIn("С (compare)", dirty.stdout)
+        self.assertIn("в коммите", dirty.stdout)
+        self.assertEqual(self.calls(), [])
 
     def test_dump_blocks_pending_configuration_commits(self):
         self.commit_object_change()

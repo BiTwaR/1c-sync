@@ -4,30 +4,6 @@ app=$(git config --local --get onecsync.executable) || exit 0
 db=$(git config --local --get onecsync.database) || exit 0
 [ -n "$app" ] && [ -n "$db" ] || exit 0
 
-# Без initFor достаточно локального status. Для полной сверки укажите
-# каталог исходников относительно корня репозитория или слово always.
-scope=$(git config --local --get onecsync.initFor)
-case "$scope" in
-    "") check=0 ;;
-    always) check=1 ;;
-    *)
-        git --literal-pathspecs diff-tree --root --quiet --no-renames -r HEAD -- "$scope"
-        case $? in
-            0) check=0 ;;
-            1) check=1 ;;
-            *) check=0; echo "1c-sync: проверьте состав коммита и выполните init вручную." >&2 ;;
-        esac
-        ;;
-esac
-
-if [ "$check" = 1 ]; then
-    "$app" --project . init -- "$db" </dev/null
-    case $? in
-        0) ;;
-        1) echo "1c-sync: найдены различия. Откройте пункт 4 (compare) для выбора файлов." >&2 ;;
-        *) echo "1c-sync: сверка с 1С не удалась. Проверьте подключение и повторите init." >&2 ;;
-    esac
-fi
-
+# Коммит проверяет только Git. Для сверки с основной конфигурацией выберите 2 (init).
 "$app" --project . status -- "$db" </dev/null || echo "1c-sync: не удалось проверить status для $db." >&2
 exit 0

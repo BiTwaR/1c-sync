@@ -8,6 +8,7 @@ from contextlib import contextmanager, ExitStack, nullcontext, redirect_stdout
 from datetime import datetime
 from difflib import unified_diff
 import errno
+import hashlib
 from fnmatch import fnmatchcase
 from itertools import islice
 import json
@@ -20,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 from unicodedata import normalize
 from xml.etree import ElementTree as ET
 
@@ -299,12 +300,14 @@ def connection_arguments(database: dict[str, Any], root: Path) -> list[str]:
 
 
 def run_database_skill(root: Path, database: dict[str, Any], skills_dir: Path | None,
-                       name: str, arguments: list[str]) -> None:
+                       name: str, arguments: list[str], *, quiet: bool = False) -> None:
     command = [sys.executable, str(skill_script(name, skills_dir))]
     command.extend(connection_arguments(database, root))
-    result = subprocess.run(command + arguments, cwd=root, stdout=sys.stderr, check=False,
+    result = subprocess.run(command + arguments, cwd=root, stdout=subprocess.PIPE if quiet else sys.stderr, check=False,
                             env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     if result.returncode != 0:
+        if result.stdout:
+            print(result.stdout.decode("utf-8", errors="replace"), file=sys.stderr)
         raise SyncError(f"{name} завершился с кодом {result.returncode}. "
                         "Проверьте путь v8path, параметры доступа и сообщение платформы выше.")
 
@@ -313,18 +316,177 @@ def dump_database(root: Path, database: dict[str, Any], output: Path, skills_dir
     run_database_skill(root, database, skills_dir, "db-dump-xml", ["-ConfigDir", str(output), "-Mode", "Full"])
 
 
-def checked_dump(root: Path, database: dict[str, Any], skills_dir: Path | None) -> dict[str, bytes]:
-    with tempfile.TemporaryDirectory(prefix="1c-sync-dump-") as temporary:
-        directory = Path(temporary)
-        dump_database(root, database, directory, skills_dir)
-        files = tree_files(directory)
+def validate_export(files: dict[str, bytes]) -> None:
     try:
         cover = ET.fromstring(files.get(CONFIGURATION, b""))
     except ET.ParseError as error:
         raise SyncError(f"Выгрузка не содержит корректного {CONFIGURATION}: {error}") from error
     if cover.find("{*}Configuration") is None:
         raise SyncError(f"В выгруженном {CONFIGURATION} отсутствует элемент Configuration.")
-    return files
+
+
+def snapshot_folder(root: Path, database: dict[str, Any]) -> Path:
+    """Один служебный каталог на id в проекте. Значение id никогда не становится путём."""
+    key = hashlib.sha256(database["id"].casefold().encode("utf-8")).hexdigest()[:20]
+    directory = state_file(root).parent / "snapshots" / key
+    for folder in (directory.parent, directory, directory / "xml"):
+        if folder.is_symlink() or folder.resolve() != folder:
+            raise SyncError(f"Ссылка в пути снимка 1С: {folder}. Проверьте локальный каталог .sync.")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory
+
+
+def snapshot_digest(root: Path, database: dict[str, Any], info: bytes,
+                    files: Mapping[str, bytes | Path]) -> str:
+    """Снимок привязан к подключению и формату. Пароли в его описании не нужны."""
+    identity = [1, database["id"], target(root, database), database.get("v8path"), database.get("user"),
+                "Hierarchical"]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8"))
+    digest.update(hashlib.sha256(info).digest())
+    for name in sorted(files):
+        digest.update(name.encode("utf-8") + b"\0")
+        content = files[name]
+        if isinstance(content, Path):
+            if content.stat().st_nlink > 1:
+                raise SyncError(f"Файл снимка имеет жёсткие ссылки: {content}. Пересоздайте снимок через init --full.")
+            content = content.read_bytes()
+        digest.update(hashlib.sha256(content).digest())
+    return digest.hexdigest()
+
+
+def dump_versions(info: bytes) -> dict[str, str] | None:
+    """Ключи используются только для распознавания исчезнувших и переименованных объектов."""
+    try:
+        node = ET.fromstring(info)
+    except (ET.ParseError, LookupError, ValueError):
+        return None
+    if node.tag.rsplit("}", 1)[-1] != "ConfigDumpInfo" or node.get("format", "Hierarchical") != "Hierarchical":
+        return None
+    objects = node.find("{*}ConfigVersions")
+    if objects is None:
+        return None
+    versions = {item.attrib["id"]: item.attrib["name"] for item in objects.iterfind(".//{*}Metadata")
+                if item.get("id") and item.get("name")}
+    return versions or None
+
+
+def read_snapshot(root: Path, database: dict[str, Any], directory: Path,
+                  preview: dict[str, bytes] | None = None) -> bytes | None:
+    """Отсутствие отметки после сбоя запрещает продолжать незавершённое обновление."""
+    marker = directory / "verified.sha256"
+    source = directory / "xml"
+    service = source / SERVICE_FILE
+    if marker.is_symlink() or service.is_symlink():
+        raise SyncError("Ссылка в служебных файлах снимка. Проверьте .sync/snapshots.")
+    if not marker.is_file() or not service.is_file():
+        return None
+    if service.stat().st_nlink > 1:
+        return None
+    expected = marker.read_text(encoding="ascii", errors="replace").strip()
+    info = service.read_bytes()
+    if not re.fullmatch(r"[a-f0-9]{64}", expected):
+        return None
+    # При подтверждении сверяем именно просмотренные байты со служебным файлом.
+    # Перед -update проверяем и содержимое локальной копии, включая модули и макеты.
+    # Для ERP не держим в памяти целое дополнительное дерево XML перед обновлением.
+    files = preview if preview is not None else tree_paths(source)
+    if snapshot_digest(root, database, info, files) != expected:
+        return None
+    return info
+
+
+def fresh_snapshot(root: Path, database: dict[str, Any], skills_dir: Path | None,
+                   directory: Path) -> dict[str, bytes]:
+    """Полная выгрузка всегда начинается с пустой папки, без файлов прежних объектов."""
+    marker = directory / "verified.sha256"
+    output = directory / "xml"
+    marker.unlink(missing_ok=True)
+    print("1С · Полная выгрузка XML в локальный снимок…", file=sys.stderr)
+    with tempfile.TemporaryDirectory(prefix="full-", dir=directory) as tmp:
+        staging = Path(tmp) / "xml"
+        staging.mkdir()
+        dump_database(root, database, staging, skills_dir)
+        files = tree_files(staging)
+        validate_export(files)
+        version = staging / SERVICE_FILE
+        info = version.read_bytes() if version.is_file() else b""
+        if dump_versions(info) is None:
+            print("Выгрузка без пригодного ConfigDumpInfo.xml. Следующая проверка будет полной.", file=sys.stderr)
+            return files
+        if output.exists():
+            shutil.rmtree(output)
+        os.replace(staging, output)
+        marker.write_text(snapshot_digest(root, database, info, files), encoding="ascii")
+        return files
+
+
+def checked_dump(root: Path, database: dict[str, Any], skills_dir: Path | None,
+                 *, full: bool = False) -> dict[str, bytes]:
+    """Всегда читаем текущее состояние 1С. Снимок ускоряет повторные обращения."""
+    directory = snapshot_folder(root, database)
+    old_info = None if full else read_snapshot(root, database, directory)
+    if old_info is not None:
+        output = directory / "xml"
+        marker = directory / "verified.sha256"
+        # Блокировка проекта удерживается до завершения команды. При обрыве или
+        # частичной записи незавершённый снимок больше не может стать основанием сверки.
+        marker.unlink()
+        try:
+            print("1С · Обновление снимка XML по версиям объектов…", file=sys.stderr)
+            run_database_skill(root, database, skills_dir, "db-dump-xml",
+                               ["-ConfigDir", str(output), "-Mode", "Changes"])
+            files = tree_files(output)
+            validate_export(files)
+            info = (output / SERVICE_FILE).read_bytes()
+            old, new = dump_versions(old_info), dump_versions(info)
+            if old is not None and new is not None and old.items() <= new.items():
+                marker.write_text(snapshot_digest(root, database, info, files), encoding="ascii")
+                return files
+            # При FullDump платформа может оставить в каталоге файлы удалённых объектов.
+            reason = "изменился состав или формат выгрузки"
+        except (SyncError, OSError) as error:
+            reason = str(error)
+        print(f"Не удалось обновить снимок ({reason}). Выполняется полная выгрузка в чистую папку.",
+              file=sys.stderr)
+    return fresh_snapshot(root, database, skills_dir, directory)
+
+
+def verify_preview(root: Path, database: dict[str, Any], skills_dir: Path | None,
+                   preview: dict[str, bytes]) -> None:
+    """Непосредственно перед записью проверяем версии относительно просмотренного снимка."""
+    directory = snapshot_folder(root, database)
+    info = read_snapshot(root, database, directory, preview)
+    ibcmd = Path(database.get("v8path") or "").stem.casefold() == "ibcmd"
+    if info is None or ibcmd:
+        # Старые выгрузки без версий и ibcmd без ключа Конфигуратора -getChanges.
+        if checked_dump(root, database, skills_dir) == preview:
+            return
+    else:
+        # Навык делит дополнительные параметры по запятым. Пути проекта и
+        # имени базы в эти параметры не подставляем. Передаём копию файла версий.
+        with tempfile.TemporaryDirectory(prefix="1c-sync-check-") as tmp:
+            if "," in tmp:
+                raise SyncError("Для проверки -getChanges задайте временную папку без запятых в пути.")
+            versions = Path(tmp) / SERVICE_FILE
+            versions.write_bytes(info)
+            check = Path(tmp) / "report"
+            check.mkdir()
+            report = check / "changes.txt"
+            # В пустом каталоге навык объявляет полную выгрузку даже при
+            # -getChanges. Конфигуратор в этом режиме создаёт только отчёт.
+            print("Проверка изменений в Конфигураторе (-getChanges)…", file=sys.stderr)
+            run_database_skill(root, database, skills_dir, "db-dump-xml", [
+                "-ConfigDir", str(check), "-AdditionalV8Arguments", "-getChanges", str(report),
+                "-configDumpInfoForChanges", str(versions),
+            ], quiet=True)
+            if report.is_symlink() or not report.is_file():
+                raise SyncError("Конфигуратор не создал отчёт -getChanges. Запись остановлена.")
+            changes = report.read_text(encoding="utf-8-sig").strip()
+            if not changes:
+                return
+            if changes == "FullDump":
+                (directory / "verified.sha256").unlink(missing_ok=True)
+    raise SyncError("Выгрузка 1С изменилась после просмотра. Проверьте различия и повторите просмотр.")
 
 
 def tree_paths(directory: Path) -> dict[str, Path]:
@@ -672,7 +834,7 @@ def init_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
     if args.dump_dir:
         dump = tree_files(args.dump_dir.expanduser())
     else:
-        dump = checked_dump(root, database, args.skills_dir)
+        dump = checked_dump(root, database, args.skills_dir, full=getattr(args, "full", False))
     differences = {
         "HEAD": compare_trees(snapshot, dump),
         source: compare_trees(tree_files(root / source), dump),
@@ -1540,7 +1702,11 @@ def load_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
         args.apply = True
     applied = False
     if args.apply:
+        if not getattr(args, "interactive", False) and plan["head"] != plan["base"]:
+            recheck_exchange(root, database, args, plan, before)
+            clean_config_paths(root, plan, head)
         if plan["count"]:
+            del before, base
             apply_load(root, plan, head, database, args, load_list)
             applied = True
             after = checked_dump(root, database, args.skills_dir)
@@ -1904,6 +2070,9 @@ def dump_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
         args.apply = True
     applied = args.apply and any(differences.values())
     if applied:
+        if not getattr(args, "interactive", False):
+            recheck_exchange(root, database, args, plan, exported)
+            current = clean_config_paths(root, plan, head)
         sys.stdout.flush()
         sys.stderr.flush()
         apply_dump(root / source, current, exported, differences)
@@ -2731,8 +2900,7 @@ def recheck_exchange(root: Path, database: dict[str, Any], args: argparse.Namesp
         raise SyncError("Точка синхронизации изменилась. Повторите просмотр.")
     if git_head(root) != plan["head"] or git_branch(root) != plan["branch"]:
         raise SyncError("Ветка или коммит изменились. Повторите просмотр.")
-    if checked_dump(root, database, args.skills_dir) != preview:
-        raise SyncError("Выгрузка 1С изменилась после просмотра. Проверьте различия и повторите просмотр.")
+    verify_preview(root, database, args.skills_dir, preview)
     if read_project(root) != args.project_snapshot:
         raise SyncError("Настройки изменились при проверке. Выберите базу заново.")
 
@@ -2752,7 +2920,7 @@ def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any]
             print("Сверка отменена.")
             return
     if command in {"load", "dump", "compare"}:
-        ui_line("Предварительный просмотр. Платформа выгрузит конфигурацию во временную папку.")
+        ui_line("Предварительный просмотр. Платформа обновит локальный снимок XML базы.")
     operation = sync_operation(root) if command in {"init", "load", "dump", "compare"} else nullcontext()
     with operation:
         if read_project(root) != project:
@@ -3285,7 +3453,9 @@ def build_parser() -> argparse.ArgumentParser:
             sub.add_argument("--rename-threshold", type=int, choices=range(1, 101), metavar="1..100", default=50,
                              help="минимальный процент сходства для переименования (по умолчанию 50)")
         if command == "init":
-            sub.add_argument("--dump-dir", type=Path, metavar="ПУТЬ",
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--full", action="store_true", help="пересоздать локальный снимок XML полностью")
+            mode.add_argument("--dump-dir", type=Path, metavar="ПУТЬ",
                              help="сверить готовую XML-выгрузку без подключения к 1С")
         if command in {"plan", "load"}:
             sub.add_argument("--format", choices=("Hierarchical", "Plain"), default="Hierarchical",
@@ -3327,9 +3497,9 @@ def main(argv: list[str] | None = None) -> int:
             return list_bases(root, read_project(root), args.json)
         args.project_snapshot = read_project(root)
         database = select_database(root, args.project_snapshot, args.database)
-        writes = args.command == "init" or getattr(args, "apply", False)
-        with sync_operation(root) if writes else nullcontext():
-            if writes and resolve_database(root, args.database) != database:
+        accesses_snapshot = args.command in {"init", "load", "dump", "compare"}
+        with sync_operation(root) if accesses_snapshot else nullcontext():
+            if accesses_snapshot and resolve_database(root, args.database) != database:
                 raise SyncError("Настройки изменились. Проверьте выбор базы и повторите команду.")
             if not args.json and args.command != "status":
                 show_database(root, database)

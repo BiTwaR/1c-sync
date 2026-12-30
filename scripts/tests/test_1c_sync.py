@@ -1268,6 +1268,7 @@ class MergeTests(GitRepositoryTestCase):
 
         def run(*options):
             args = sync["build_parser"]().parse_args(["load", "test", "--json", *options])
+            args.project_snapshot = self.project
             output = io.StringIO()
             with redirect_stdout(output):
                 code = sync["load_command"](self.root, database, args)
@@ -1277,7 +1278,7 @@ class MergeTests(GitRepositoryTestCase):
             events.append(staging)
             return lambda added, removed: events.append(added)
 
-        values = iter([before, before, before, before, after])
+        values = iter([before, before, before, before, before, before, after])
         with patch.dict(sync["load_command"].__globals__, prepare_merge=prepare,
                         checked_dump=lambda *_: next(values)):
             code, preview = run()
@@ -1561,6 +1562,246 @@ for name in names:
     def menu(self, *answers):
         return self.cli("menu", "--skills-dir", "skills", answers=("test", *answers, "0"))
 
+    def enable_incremental(self):
+        """Синтетический Конфигуратор меняет только затронутые файлы в папке выгрузки."""
+        self.write("skills/db-dump-xml/scripts/db-dump-xml.py", b"""
+from hashlib import sha256
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+args = sys.argv[1:]
+def arg(name):
+    return args[args.index(name) + 1]
+
+base = Path(arg('-InfoBasePath'))
+source = base / 'configuration'
+output = Path(arg('-ConfigDir'))
+info = 'ConfigDumpInfo.xml'
+report = '-getChanges' in args
+mode = 'getChanges' if report else arg('-Mode')
+with (base / 'calls').open('a') as log:
+    log.write(mode + '\\n')
+xml = ET.Element('ConfigDumpInfo', format='Hierarchical', version='2.20')
+records = ET.SubElement(xml, 'ConfigVersions')
+content = {p.relative_to(source).as_posix():p.read_bytes() for p in source.rglob('*') if p.is_file() and p.name != info}
+for name in sorted(content):
+    ET.SubElement(records, 'Metadata', id=sha256(name.encode()).hexdigest(), name=name,
+                  configVersion=sha256(content[name]).hexdigest())
+versions = ET.tostring(xml, encoding='utf-8')
+if report:
+    assert '-AdditionalV8Arguments' in args and '-Mode' not in args
+    assert not list(output.iterdir())
+    versions_path = Path(arg('-configDumpInfoForChanges'))
+    assert versions_path.name == info and versions_path.is_file()
+    before = versions_path.read_bytes()
+    report_path = Path(arg('-getChanges'))
+    if (base / 'probe-error').exists():
+        raise SystemExit(15)
+    if (base / 'probe-missing').exists():
+        raise SystemExit(0)
+    if (base / 'probe-full').exists():
+        report_path.write_bytes(b'FullDump\\r\\n')
+    elif (base / 'probe-empty').exists():
+        report_path.write_bytes(b'')
+    elif (base / 'drift').exists() or before != versions:
+        report_path.write_bytes(b'Modified: Catalogs.Old\\n')
+    else:
+        report_path.write_bytes(b'\\xef\\xbb\\xbf')
+    raise SystemExit(0)
+
+if mode == 'Full':
+    assert not list(output.iterdir())
+elif mode == 'Changes':
+    assert (output / info).is_file()
+    assert (output / 'Configuration.xml').is_file()
+    if (base / 'partial-error').exists():
+        (output / 'HalfWritten.xml').write_bytes(b'partial')
+        raise SystemExit(18)
+else:
+    raise AssertionError(mode)
+for name, data in content.items():
+    path = output / name
+    if not path.is_file() or path.read_bytes() != data:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+(output / info).write_bytes(versions)
+""")
+
+    def snapshot_path(self):
+        return next((self.root / ".sync/snapshots").glob("*/xml"))
+
+    def test_incremental_load_uses_version_check_and_verifies_real_result(self):
+        self.enable_incremental()
+        self.command("init", "--json")
+        self.assertTrue((self.snapshot_path() / "ConfigDumpInfo.xml").is_file())
+        self.commit_object_change()
+        self.menu("5", "да test")
+        self.assertEqual(self.calls(), ["Full", "Changes", "getChanges", "load", "Changes"])
+        self.assertEqual(sync["database_state"](self.root, "test")["commit"], self.git("rev-parse", "HEAD"))
+        self.assertEqual((self.root / "src/cf/ConfigDumpInfo.xml").read_bytes(), b"initial")
+        self.assertFalse(self.git("status", "--short", "--untracked-files=all", "--", ".sync"))
+        self.assertEqual(self.git("ls-files", "--", ".sync"), "")
+
+    def test_cache_survives_dump_commit_and_init_but_not_address_change(self):
+        self.enable_incremental()
+        self.write("base/configuration/Catalogs/Old.xml", b"from 1C\n")
+        self.menu("6", "да test")
+        self.git("add", "src/cf")
+        self.git("commit", "-qm", "import")
+        self.cli("status", "test", "--json")
+        self.command("plan", "--json")
+        self.assertEqual(self.calls(), ["Full", "getChanges"])
+        self.command("init", "--json")
+        self.assertEqual(self.calls(), ["Full", "getChanges", "Changes"])
+        self.assertEqual((self.snapshot_path() / "Catalogs/Old.xml").read_bytes(), b"from 1C\n")
+        self.command("init", "--full")
+        self.assertEqual(self.calls()[-1], "Full")
+        shutil.copytree(self.root / "base", self.root / "new-copy")
+        (self.root / "new-copy/calls").unlink()
+        self.project["databases"][0]["path"] = "new-copy"
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        self.command("init", "--json")
+        self.assertEqual((self.root / "new-copy/calls").read_text().splitlines(), ["Full"])
+
+    def test_compare_does_not_replace_baseline_or_lose_unselected_database_edits(self):
+        self.enable_incremental()
+        self.command("init")
+        saved = self.state_path.read_bytes()
+        self.write("base/configuration/Example.bsl", b"// one\n")
+        self.write("base/configuration/Other.bsl", b"// two\n")
+        result = json.loads(self.command("compare", "--take", "Other.bsl", "--apply", "--json").stdout)
+        self.assertTrue(result["applied"])
+        self.assertIn("Example.bsl", result["remaining"]["added"])
+        self.assertFalse((self.root / "src/cf/Example.bsl").exists())
+        self.assertTrue((self.snapshot_path() / "Example.bsl").is_file())
+        self.assertEqual(self.state_path.read_bytes(), saved)
+        self.assertEqual(self.calls(), ["Full", "Changes", "getChanges"])
+
+    def test_changes_during_confirmation_stop_writes_in_either_direction(self):
+        self.enable_incremental()
+        self.write("base/configuration/Catalogs/Old.xml", b"from Designer\n")
+        self.write("base/drift", b"")
+        for answers in (("4", "1", "да test"), ("6", "да test")):
+            result = self.menu(*answers)
+            self.assertIn("изменилась", result.stderr)
+            self.assertFalse(self.git("status", "--porcelain", "--", "src/cf"))
+        self.write("base/configuration/Catalogs/Old.xml", b"Old content\n")
+        self.commit_object_change()
+        blocked = self.menu("5", "да test")
+        self.assertIn("изменилась", blocked.stderr)
+        self.assertEqual(self.calls(), ["Full", "getChanges", "Changes", "getChanges", "Changes", "getChanges"])
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_probe_errors_missing_report_and_full_dump_never_allow_recording(self):
+        self.enable_incremental()
+        self.commit_object_change()
+        for event in ("probe-error", "probe-missing", "probe-full"):
+            with self.subTest(event=event):
+                flag = self.root / "base" / event
+                flag.touch()
+                result = self.menu("5", "да test")
+                self.assertIn("Ошибка:", result.stderr)
+                self.assertEqual(self.calls()[-1], "getChanges")
+                self.assertNotIn("load", self.calls())
+                self.assertEqual(self.state_path.read_bytes(), self.before_state)
+                flag.unlink()
+        self.command("load")
+        self.assertEqual(self.calls()[-1], "Full")
+
+    def test_failed_or_interrupted_increment_rebuilds_an_empty_directory(self):
+        self.enable_incremental()
+        self.command("init")
+        self.write("base/partial-error", b"")
+        self.command("init")
+        self.assertEqual(self.calls(), ["Full", "Changes", "Full"])
+        self.assertFalse((self.snapshot_path() / "HalfWritten.xml").exists())
+        directory = self.snapshot_path()
+        (directory.parent / "verified.sha256").unlink()
+        (directory / "Crash.xml").write_bytes(b"partial")
+        self.command("init")
+        self.assertEqual(self.calls()[-1], "Full")
+        self.assertFalse((self.snapshot_path() / "Crash.xml").exists())
+
+    def test_snapshot_invalidated_by_local_damage_or_missing_service_file(self):
+        self.enable_incremental()
+        self.command("init")
+        for file in ("Catalogs/Old.xml", "ConfigDumpInfo.xml", "Configuration.xml"):
+            with self.subTest(file=file):
+                (self.snapshot_path() / file).unlink()
+                self.command("init")
+                self.assertEqual(self.calls()[-1], "Full")
+        (self.snapshot_path() / "Catalogs/Old.xml").write_bytes(b"tampered\n")
+        self.command("init")
+        self.assertEqual(self.calls(), ["Full"] * 5)
+
+    def test_disappearing_metadata_drops_stale_xml_before_dump(self):
+        self.enable_incremental()
+        self.command("init")
+        (self.root / "base/configuration/Catalogs/Old.xml").rename(self.root / "base/configuration/Catalogs/New.xml")
+        result = json.loads(self.command("dump", "--apply", "--json").stdout)
+        self.assertEqual(result["differences"]["deleted"], ["Catalogs/Old.xml"])
+        self.assertEqual(result["differences"]["added"], ["Catalogs/New.xml"])
+        self.assertFalse((self.root / "src/cf/Catalogs/Old.xml").exists())
+        self.assertFalse((self.snapshot_path() / "Catalogs/Old.xml").exists())
+        self.assertEqual(self.calls(), ["Full", "Changes", "Full", "getChanges"])
+
+    def test_snapshot_is_separate_per_id_and_offline_init_leaves_it_alone(self):
+        self.enable_incremental()
+        self.command("init")
+        first = self.snapshot_path()
+        shutil.copytree(self.root / "base/configuration", self.root / "base2/configuration")
+        self.write("base2/1Cv8.1CD", b"")
+        self.cli("init", "other", "--skills-dir", "skills")
+        self.assertEqual((self.root / "base2/calls").read_text().splitlines(), ["Full"])
+        self.assertEqual(len(list((self.root / ".sync/snapshots").glob("*/xml"))), 2)
+        (first / "Example.bsl").write_bytes(b"// private\n")
+        self.command("init", "--dump-dir", self.dump())
+        self.assertTrue((first / "Example.bsl").exists())
+        self.assertEqual(self.calls(), ["Full"])
+
+    def test_incremental_verification_rejects_unexpected_result_after_load(self):
+        self.enable_incremental()
+        self.commit_object_change()
+        self.write("base/wrong-result", b"")
+        result = json.loads(self.command("load", "--apply", "--json", code=1).stdout)
+        self.assertFalse(result["verified"])
+        self.assertEqual(self.calls(), ["Full", "getChanges", "load", "Changes"])
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
+    def test_ibcmd_rechecks_snapshot_without_designer_arguments(self):
+        self.enable_incremental()
+        self.project["v8path"] = "Платформа/ibcmd.exe"
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        self.commit_object_change()
+        self.command("load", "--apply", "--json")
+        self.assertEqual(self.calls(), ["Full", "Changes", "load", "Changes"])
+
+    def test_empty_report_allows_apply_and_automation_rejects_drift(self):
+        self.enable_incremental()
+        self.write("base/configuration/Catalogs/Old.xml", b"from 1C\n")
+        self.write("base/drift", b"")
+        blocked = self.command("dump", "--apply", "--json", code=2)
+        self.assertIn("изменилась", blocked.stderr)
+        self.assertEqual(self.git("status", "--short", "--", "src/cf"), "")
+        (self.root / "base/drift").unlink()
+        self.write("base/probe-empty", b"")
+        self.assertTrue(json.loads(self.command("dump", "--apply", "--json").stdout)["applied"])
+        self.assertEqual(self.calls(), ["Full", "getChanges", "Changes", "getChanges"])
+
+    def test_link_inside_local_snapshot_blocks_update_of_other_files(self):
+        self.enable_incremental()
+        self.command("init")
+        path = self.snapshot_path() / "Catalogs/Old.xml"
+        path.unlink()
+        try:
+            path.symlink_to(self.root / "src/cf/Catalogs/Old.xml")
+        except OSError:
+            self.skipTest("Создание символьных ссылок недоступно")
+        self.assertIn("ссылка", self.command("init", code=2).stderr.lower())
+        self.assertEqual(self.calls(), ["Full"])
+        self.assertEqual((self.root / "src/cf/Catalogs/Old.xml").read_bytes(), b"Old content\n")
+
     def test_menu_previews_and_cancels_load_then_confirms_only_active_id(self):
         head = self.commit_object_change()
         reviewed = self.menu("plan", "5", "", "load", "да other")
@@ -1600,6 +1841,16 @@ for name in names:
         self.assertEqual(self.calls(), ["dump", "dump"])
         self.assertFalse(self.git("status", "--short", "--", "src/cf"))
 
+    def test_apply_rechecks_legacy_export_when_versions_are_unavailable(self):
+        self.commit_object_change()
+        fake = self.root / "skills/db-dump-xml/scripts/db-dump-xml.py"
+        with fake.open("ab") as stream:
+            stream.write(b"\n(base / 'configuration/Catalogs/Old.xml').write_bytes(b'drift')\n")
+        result = self.command("load", "--apply", code=2)
+        self.assertIn("изменилась", result.stderr)
+        self.assertEqual(self.calls(), ["dump", "dump"])
+        self.assertEqual(self.state_path.read_bytes(), self.before_state)
+
     def test_menu_never_offers_apply_on_mismatch_or_dirty_files(self):
         self.commit_object_change()
         self.write("base/configuration/Catalogs/Old.xml", b"independent changes")
@@ -1624,7 +1875,7 @@ for name in names:
         result = json.loads(self.command("load", "--apply", "--json").stdout)
         self.assertTrue(result["applied"])
         self.assertTrue(result["verified"])
-        self.assertEqual(self.calls(), ["dump", "dump", "load", "dump"])
+        self.assertEqual(self.calls(), ["dump", "dump", "dump", "load", "dump"])
         self.assertEqual(sync["database_state"](self.root, "test")["commit"], head)
         self.assertEqual((self.root / "src/cf/ConfigDumpInfo.xml").read_bytes(), b"initial")
         self.assertEqual(self.git("status", "--porcelain", "--", "src/cf"), "")
@@ -1647,14 +1898,14 @@ for name in names:
         result = json.loads(self.command("load", "--apply", "--json").stdout)
         self.assertFalse(result["applied"])
         self.assertTrue(result["verified"])
-        self.assertEqual(self.calls(), ["dump", "dump"])
+        self.assertEqual(self.calls(), ["dump"] * 3)
         self.assertEqual(sync["database_state"](self.root, "test")["commit"], self.git("rev-parse", "HEAD"))
 
     def test_load_preserves_baseline_after_failed_or_unverified_load(self):
         self.commit_object_change()
         self.write("base/load-error", b"")
         self.assertIn("db-load-xml", self.command("load", "--apply", code=2).stderr)
-        self.assertEqual(self.calls(), ["dump", "load"])
+        self.assertEqual(self.calls(), ["dump", "dump", "load"])
         self.assertEqual(self.state_path.read_bytes(), self.before_state)
 
         (self.root / "base/load-error").unlink()
@@ -1662,7 +1913,7 @@ for name in names:
         result = json.loads(self.command("load", "--apply", "--json", code=1).stdout)
         self.assertTrue(result["applied"])
         self.assertFalse(result["verified"])
-        self.assertEqual(self.calls(), ["dump", "load", "dump", "load", "dump"])
+        self.assertEqual(self.calls(), ["dump", "dump", "load", "dump", "dump", "load", "dump"])
         self.assertEqual(self.state_path.read_bytes(), self.before_state)
 
     def test_load_blocks_configuration_xml_and_unassessed_deletions(self):
@@ -1686,7 +1937,7 @@ for name in names:
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.state_path.read_bytes(), self.before_state)
 
-    def test_optional_post_commit_syncs_only_selected_base_when_xml_matches(self):
+    def test_post_commit_only_runs_status_even_with_legacy_init_settings(self):
         hooks = self.root / ".git/hooks"
         hooks.mkdir(exist_ok=True)
         hook = hooks / "post-commit"
@@ -1714,19 +1965,15 @@ for name in names:
             self.assertEqual(self.calls(), [])
             self.assertEqual(self.state_path.read_bytes(), self.before_state)
             commit("src/cf/Catalogs/Old.xml", b"only in Git\n")
-            self.assertEqual(self.calls(), ["dump"])
-            self.assertEqual(self.state_path.read_bytes(), self.before_state)
             self.write("base/configuration/Catalogs/Old.xml", b"from designer\n")
             commit("src/cf/Catalogs/Old.xml", b"from designer\n")
-            self.assertEqual(self.calls(), ["dump", "dump"])
-            self.assertEqual(sync["database_state"](self.root, "test")["commit"], self.git("rev-parse", "HEAD"))
-            self.assertIsNone(sync["database_state"](self.root, "other"))
             self.git("config", "--local", "onecsync.initFor", "always")
-            commit("README.md", b"full check")
-            self.assertEqual(self.calls(), ["dump"] * 3)
+            commit("README.md", b"legacy setting")
             self.git("config", "--local", "--unset", "onecsync.initFor")
             commit("src/cf/Changed.xml", b"status only")
-            self.assertEqual(self.calls(), ["dump"] * 3)
+            self.assertEqual(self.calls(), [])
+            self.assertEqual(self.state_path.read_bytes(), self.before_state)
+            self.assertIsNone(sync["database_state"](self.root, "other"))
 
     def test_compare_shortcut_accepts_both_layouts_after_plan_and_in_menu(self):
         reviewed = self.menu("C", "с", "c", "С", "4", "compare")

@@ -8,6 +8,7 @@ from contextlib import contextmanager, ExitStack, nullcontext, redirect_stdout
 from datetime import datetime
 from difflib import unified_diff
 import errno
+import getpass
 import hashlib
 from fnmatch import fnmatchcase
 from itertools import islice
@@ -16,11 +17,13 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import runpy
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from typing import Any, Callable, Iterable, Mapping
 from unicodedata import normalize
 from xml.etree import ElementTree as ET
@@ -73,7 +76,7 @@ def read_project(root: Path) -> dict[str, Any]:
             if key in seen:
                 raise SyncError(f"Повторяется id {database['id']!r} в {project_file}. Задайте уникальные id.")
             seen.add(key)
-            for field in ("type", "path", "configSrc", "v8path", "name", "server", "ref", "user"):
+            for field in ("type", "path", "configSrc", "v8path", "name", "server", "ref", "user", "password"):
                 if database.get(field) is not None and not isinstance(database[field], str):
                     raise SyncError(f"{database['id']}.{field}: ожидается строка в {project_file}")
             for field in ("aliases", "branches"):
@@ -294,20 +297,96 @@ def connection_arguments(database: dict[str, Any], root: Path) -> list[str]:
         raise SyncError(f"Неизвестный тип базы: {kind}")
     if database.get("user"):
         arguments.extend(["-UserName", str(database["user"])])
-    if database.get("password") is not None:
-        arguments.extend(["-Password", str(database["password"])])
     return arguments
+
+
+VAULT = "secret://keyring/"
+SESSION = "secret://session/"
+# Заполняется только при явном выборе ввода на сеанс. В дочерние процессы
+# передаётся только пароль выбранной базы и только на время вызова навыка.
+session_passwords: dict[str, str] = {}
+
+
+def hidden_password() -> str:
+    label = "Пароль 1С (ввод скрыт, Enter — пустой пароль): "
+    if not sys.stdin.isatty():
+        return input(label)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(label)
+        except getpass.GetPassWarning:
+            raise SyncError("Терминал не поддерживает скрытый ввод. Запустите 1c-sync в обычном терминале.") from None
+
+
+def credential_key(root: Path, db: dict[str, Any]) -> str:
+    """Запись одного пользователя нельзя применить к изменённому адресу подключения."""
+    token = db["password"].rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        raise SyncError("Некорректная ссылка на пароль. Настройте доступ в пункте 9.")
+    identity = [db["id"], address(root, db), db.get("user") or ""]
+    return token + "-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+
+
+def use_vault(key: str, password: str | None = None) -> str:
+    try:
+        import sync_credentials
+    except ModuleNotFoundError:
+        raise SyncError("Для системного хранилища скопируйте scripts/sync_credentials.py.") from None
+    try:
+        return sync_credentials.vault(key, password)
+    except sync_credentials.StoreError as error:
+        raise SyncError(str(error)) from None
+
+
+def remember_password(root: Path, db: dict[str, Any], password: str) -> None:
+    key = credential_key(root, db)
+    if db["password"].startswith(VAULT):
+        use_vault(key, password)
+    else:
+        session_passwords[key] = password
+
+
+def access_password(root: Path, db: dict[str, Any]) -> str:
+    ref = db.get("password") or ""
+    if ref.startswith(VAULT):
+        return use_vault(credential_key(root, db))
+    if ref.startswith(SESSION):
+        key = credential_key(root, db)
+        if key not in session_passwords:
+            if not sys.stdin.isatty():
+                raise SyncError("Для пароля на сеанс откройте терминал или настройте хранилище в пункте 9.")
+            value = hidden_password()
+            if not value:
+                raise SyncError("Вход в базу отменён. Пароль на сеанс не задан.")
+            session_passwords[key] = value
+        return session_passwords[key]
+    return ref
 
 
 def run_database_skill(root: Path, database: dict[str, Any], skills_dir: Path | None,
                        name: str, arguments: list[str], *, quiet: bool = False) -> None:
     command = [sys.executable, str(skill_script(name, skills_dir))]
     command.extend(connection_arguments(database, root))
-    result = subprocess.run(command + arguments, cwd=root, stdout=subprocess.PIPE if quiet else sys.stderr, check=False,
-                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    environment = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    password = access_password(root, database)
+    if password:
+        if not password.startswith("secret://") or database.get("password", "").startswith((VAULT, SESSION)):
+            variable = "ONEC_SYNC_AUTH_" + secrets.token_hex(16)
+            environment[variable] = password
+            password = "secret://env/" + variable
+        command.extend(["-Password", password])
+    capture = bool(password) or quiet
+    result = subprocess.run(command + arguments, cwd=root, stdout=subprocess.PIPE if capture else sys.stderr,
+                            stderr=subprocess.STDOUT if password else None, check=False, env=environment)
+    if result.stdout and (not quiet or result.returncode):
+        output = result.stdout.decode("utf-8", errors="replace")
+        if password.startswith("secret://env/"):
+            key = password.removeprefix("secret://env/")
+            if environment.get(key):
+                output = output.replace(environment[key], "***")
+        print(output.rstrip(), file=sys.stderr)
     if result.returncode != 0:
-        if result.stdout:
-            print(result.stdout.decode("utf-8", errors="replace"), file=sys.stderr)
         raise SyncError(f"{name} завершился с кодом {result.returncode}. "
                         "Проверьте путь v8path, параметры доступа и сообщение платформы выше.")
 
@@ -1602,7 +1681,10 @@ def prepare_merge(root: Path, database: dict[str, Any], staging: Path,
                 skill["reject_secret_user"]("-UserName", database["user"])
                 connect.append("/N" + quote(database["user"]))
             if database.get("password"):
-                connect.append("/P" + quote(skill["resolve_secret"](database["password"])))
+                password = access_password(root, database)
+                if not database["password"].startswith((VAULT, SESSION)):
+                    password = skill["resolve_secret"](password)
+                connect.append("/P" + quote(password))
             secure = skill["secure_command_line_enabled"](connection) or bool(database.get("password"))
     except (SystemExit, KeyError) as error:
         raise SyncError("Не удалось подготовить /MergeCfg. Проверьте платформу и версию db-load-xml.") from error
@@ -2146,6 +2228,18 @@ def register_project(name: str, folder: Path, *, move: bool = False) -> dict[str
     return record
 
 
+def available_project_id(entries: list[dict[str, Any]], root: Path) -> str:
+    base = re.sub(r"[^\w.-]", "-", normalize("NFC", root.name)).strip("-.") or "project"
+    if base.isdecimal():
+        base = "project-" + base
+    name = base
+    index = 2
+    while any(catalog.key(e["id"]) == catalog.key(name) for e in entries):
+        name = f"{base}-{index}"
+        index += 1
+    return name
+
+
 def remember_open(root: Path) -> str:
     """Запоминаем только открытый проект. Выбор базы принадлежит текущему сеансу."""
     profile = local_catalog()
@@ -2153,15 +2247,7 @@ def remember_open(root: Path) -> str:
         entries = data["projects"]
         entry = catalog.by_path(entries, root)
         if entry is None:
-            base = re.sub(r"[^\w.-]", "-", root.name).strip("-.") or "project"
-            if base.isdecimal():
-                base = "project-" + base
-            name = base
-            index = 2
-            while any(catalog.key(e["id"]) == catalog.key(name) for e in entries):
-                name = f"{base}-{index}"
-                index += 1
-            entry = catalog.register(entries, name, root)
+            entry = catalog.register(entries, available_project_id(entries, root), root)
             exclude_settings(root)
         catalog.mark_open(entry)
         return entry["id"]
@@ -2393,7 +2479,7 @@ def unquote_path(value: str) -> str:
     return value
 
 
-def choose_project() -> Path | None:
+def choose_project(skills: Path | None = None) -> Path | None:
     if not shutil.which("git"):
         raise SyncError("Установите Git и проверьте git --version в новом терминале.")
     directory = Path.cwd()
@@ -2403,17 +2489,20 @@ def choose_project() -> Path | None:
             return project
     heading("Первый запуск")
     print()
-    ui_line("Укажите путь к папке Git-проекта с XML. Если исходники в Учёт/src/cf, выберите папку Учёт.")
+    ui_line("Есть база 1С? Введите Н. Есть готовый Git-проект с XML? Укажите путь к его корневой папке.")
     print()
     field("Текущая папка", directory)
     while True:
         section("Другие действия")
+        option("Н", "Создать проект из базы 1С")
         option("*", "Найти проекты в общей папке")
         option("!", "Настроить скрипты и платформу")
         option(0, "Выйти")
         answer = prompt("Путь к проекту или действие [Enter — текущая папка]")
-        if answer in {"*", "!"}:
+        if answer.casefold() in {"*", "!", "н", "n", "h", "new"}:
             try:
+                if answer.casefold() in ("н", "n", "h", "new"):
+                    return new_project(skills)
                 if answer == "!":
                     tools_menu()
                 else:
@@ -2465,7 +2554,8 @@ def exclude_settings(root: Path) -> None:
         raise SyncError("Добавьте /.v8-project.json и /.sync/ в конец .gitignore и повторите настройку.")
 
 
-def save_project(root: Path, previous: dict[str, Any], updated: dict[str, Any]) -> None:
+def save_project(root: Path, previous: dict[str, Any], updated: dict[str, Any],
+                 *, login: tuple[dict[str, Any], str] | None = None) -> None:
     path = root / ".v8-project.json"
     with sync_operation(root):
         if project_settings(root) != previous:
@@ -2474,6 +2564,10 @@ def save_project(root: Path, previous: dict[str, Any], updated: dict[str, Any]) 
             tmp = Path(directory) / path.name
             tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             tmp.chmod(0o600)
+            if login:
+                # Сначала проверяем индекс, блокировку и версию проекта. При
+                # отказе хранилища исходная запись остаётся на месте.
+                remember_password(root, *login)
             os.replace(tmp, path)
 
 
@@ -2561,7 +2655,40 @@ def ask_path(root: Path, label: str, default: str, filename: str) -> str:
             print(f"Ошибка: {error}")
 
 
-def advanced_fields(root: Path, db: dict[str, Any]) -> None:
+def protect_platform_args(db: dict[str, Any], project_platform: str | None = None) -> None:
+    # 1cv8 поддерживает защищённую командную строку /@. ibcmd её не принимает.
+    platform = db.get("v8path") or project_platform or profile_option("v8path") or ""
+    db["secureCommandLine"] = Path(platform).stem.casefold() != "ibcmd"
+
+
+def platform_field(root: Path, db: dict[str, Any], *, immediate: bool = False) -> None:
+    platform = unquote_path(ask("Путь к 1cv8 или каталогу платформы (Enter — общая настройка или автопоиск)",
+                                db.get("v8path") or ""))
+    if platform == "-":
+        db.pop("v8path", None)
+    elif platform:
+        executable = platform_path(root, platform)
+        if not executable.exists():
+            if immediate:
+                raise SyncError(f"Путь к платформе недоступен: {executable}. Проверьте путь к 1cv8.")
+            print(f"Путь к платформе пока недоступен: {executable}. Перед сверкой проверьте его в пункте 9.")
+        db["v8path"] = str(configured_path(root, platform)) if immediate else platform
+
+
+def new_password(db: dict[str, Any]) -> str:
+    password = hidden_password()
+    if password:
+        if password == ":q":
+            raise CancelSetup
+        prefix = VAULT if ask_yes("Запомнить пароль в системном хранилище этого компьютера") else SESSION
+        db["password"] = prefix + secrets.token_hex(16)
+        print("Пароль сохранится в хранилище ОС." if prefix == VAULT else "Пароль действует до выхода из программы.")
+    else:
+        db.pop("password", None)
+    return password
+
+
+def advanced_fields(root: Path, db: dict[str, Any]) -> str:
     section("Дополнительные параметры")
     ui_line("Enter сохраняет значение, знак - очищает поле. Пути считаются от папки проекта.")
     for key, label in (("aliases", "Псевдонимы через запятую"),
@@ -2571,25 +2698,19 @@ def advanced_fields(root: Path, db: dict[str, Any]) -> None:
             db.pop(key, None)
         elif values:
             db[key] = [value.strip() for value in values.split(",") if value.strip()]
-    platform = unquote_path(ask("Путь к 1cv8 или каталогу платформы (пусто — общий путь или автопоиск)",
-                               db.get("v8path") or ""))
-    if platform == "-":
-        db.pop("v8path", None)
-    elif platform:
-        executable = platform_path(root, platform)
-        if not executable.exists():
-            print(f"Путь к платформе пока недоступен: {executable}. Перед сверкой проверьте его в пункте 9.")
-        db["v8path"] = platform
+    platform_field(root, db)
     user = ask("Пользователь 1С", db.get("user") or "")
     if user == "-":
         db.pop("user", None)
     elif user:
         db["user"] = user
-    print("Для пароля укажите имя переменной окружения, например TEST_1C_PASSWORD.")
+    ui_line("Введите * для скрытого ввода пароля или имя переменной окружения, например TEST_1C_PASSWORD.")
     if "password" in db:
         print("Пароль уже настроен. Enter сохранит его.")
     while True:
-        variable = ask("Имя переменной с паролем (пусто — пропустить)")
+        variable = ask("Звёздочка, имя переменной или Enter")
+        if variable == "*":
+            return new_password(db)
         if variable == "-":
             db.pop("password", None)
         elif variable:
@@ -2597,13 +2718,31 @@ def advanced_fields(root: Path, db: dict[str, Any]) -> None:
                 print("Допустимы латинские буквы, цифры и _. Начните с буквы или _.")
                 continue
             db["password"] = "secret://env/" + variable
-        break
+        return ""
+
+
+def connection_fields(root: Path, db: dict[str, Any]) -> None:
+    file_base = (db.get("type") or ("file" if db.get("path") else "server")).casefold() == "file"
+    kind = ask("Тип подключения: 1 — файловая база, 2 — серверная", "1" if file_base or "type" not in db else "2")
+    while kind not in ("1", "2"):
+        kind = ask("Введите 1 или 2", required=True)
+    if kind == "1":
+        db["type"] = "file"
+        db["path"] = ask_path(root, "Папка файловой базы с 1Cv8.1CD", db.get("path") or "", "1Cv8.1CD")
+        db.pop("server", None)
+        db.pop("ref", None)
+    else:
+        db["type"] = "server"
+        db["server"] = ask("Сервер 1С, например srv01:1541", db.get("server") or "", required=True)
+        db["ref"] = ask("Имя базы на сервере", db.get("ref") or "", required=True)
+        db.pop("path", None)
 
 
 def edit_database(root: Path, project: dict[str, Any], active: str | None = None) -> str | None:
     """Сформировать черновик, не трогая неизвестные поля реестра и состояние других баз."""
     heading("Настройка базы" if active else "Новая база")
     ui_line("Enter принимает предложенное значение. Для отмены введите :q.")
+    password = ""
     entries = project["databases"].copy()
     if active:
         index = next(i for i, db in enumerate(entries) if db["id"] == active)
@@ -2624,25 +2763,16 @@ def edit_database(root: Path, project: dict[str, Any], active: str | None = None
         entries.append(db)
     entries[index] = db
     db["name"] = ask("Название базы", db.get("name") or db["id"], required=True)
-    file_base = (db.get("type") or ("file" if db.get("path") else "server")).casefold() == "file"
-    kind = ask("Тип подключения: 1 — файловая база, 2 — серверная", "1" if file_base or not active else "2")
-    while kind not in ("1", "2"):
-        kind = ask("Введите 1 или 2", required=True)
-    if kind == "1":
-        db["type"] = "file"
-        db["path"] = ask_path(root, "Папка файловой базы с 1Cv8.1CD", db.get("path") or "", "1Cv8.1CD")
-        db.pop("server", None)
-        db.pop("ref", None)
-    else:
-        db["type"] = "server"
-        db["server"] = ask("Сервер 1С, например srv01:1541", db.get("server") or "", required=True)
-        db["ref"] = ask("Имя базы на сервере", db.get("ref") or "", required=True)
-        db.pop("path", None)
+    connection_fields(root, db)
     suggested = db.get("configSrc") or next((p for p in ("src/cf", "src/config", "src", "cf")
                                              if (root / p / CONFIGURATION).is_file()), "")
     db["configSrc"] = ask_path(root, "Папка XML с Configuration.xml внутри проекта", suggested, CONFIGURATION)
     if ask_yes("Настроить пользователя, платформу, псевдонимы и ветки"):
-        advanced_fields(root, db)
+        password = advanced_fields(root, db)
+    if active and (db.get("password") or "").startswith(VAULT) and not password:
+        if credential_key(root, db) != credential_key(root, project["databases"][index]):
+            ui_line("Вы сменили адрес или пользователя 1С. Введите пароль для нового подключения.")
+            password = new_password(db)
     updated = {**project, "databases": entries}
     if not active and len(entries) == 1 and not project.get("default"):
         updated["default"] = db["id"]
@@ -2660,9 +2790,218 @@ def edit_database(root: Path, project: dict[str, Any], active: str | None = None
     ui_line("Сохранить параметры в .v8-project.json и локально исключить его и .sync/ из Git?")
     if not ask_yes("Сохранить"):
         raise CancelSetup
-    save_project(root, project, updated)
+    if (db.get("password") or "").startswith((VAULT, SESSION)):
+        protect_platform_args(db, project.get("v8path"))
+    save_project(root, project, updated, login=(db, password) if password else None)
     print("Параметры сохранены. Для начала проверьте состояние (status).")
     return db["id"]
+
+
+def select_source() -> dict[str, Any]:
+    """Базу выбирают явно, даже когда в списке осталась одна строка."""
+    heading("Новый проект из базы 1С")
+    ui_line("1 из 3  ·  Выберите источник. Для проверки используйте тестовую копию.")
+    ui_line("На любом шаге :q отменяет настройку.")
+    paths = catalog.launcher_files()
+    while True:
+        try:
+            bases = catalog.launcher_bases(paths)
+        except (OSError, UnicodeError):
+            ui_line("Список 1С не читается. Выберите другой .v8i или введите параметры вручную.")
+            bases = []
+        if bases:
+            section("Список запуска 1С")
+            for number, item in enumerate(bases, 1):
+                option(number, item["name"])
+                ui_line(item.get("path") or address(Path.cwd(), item), 7)
+        else:
+            print("  В списке запуска нет доступных файловых и серверных подключений.")
+        actions(("+", "Ввести базу вручную"), ("Ф", "Другой список .v8i"), (0, "Отмена"))
+        answer = ask("Номер базы или действие", required=True).casefold()
+        if answer == "0":
+            raise CancelSetup
+        if answer in ("ф", "f"):
+            path = configured_path(Path.cwd(), unquote_path(ask("Путь к .v8i", required=True)))
+            if path.suffix.casefold() != ".v8i" or not path.is_file():
+                print("Укажите файл списка баз с расширением .v8i.")
+                continue
+            paths = [path]
+            continue
+        if answer == "+":
+            db = {"name": ask("Наименование базы в 1c-sync", required=True)}
+            connection_fields(Path.cwd(), db)
+            if db.get("path"):
+                db["path"] = str(configured_path(Path.cwd(), db["path"]))
+            return db
+        db = numbered_item(bases, answer)
+        if db:
+            if "path" in db:
+                if not Path(db["path"]).expanduser().is_absolute():
+                    raise SyncError("В списке задан относительный путь. Выберите + и введите путь к базе вручную.")
+                db["path"] = str(configured_path(Path.cwd(), db["path"]))
+            return db
+        print("Выберите номер базы или введите + для ручного подключения.")
+
+
+def check_empty_folder(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and (not path.is_dir() or any(path.iterdir()))):
+        raise SyncError(f"Выберите новую или пустую папку. Указанный путь уже занят: {path}")
+    if any((parent / ".git").exists() or (parent / ".v8-project.json").exists() for parent in path.parents):
+        raise SyncError("Выберите папку вне других проектов Git и 1c-sync.")
+    if any((parent / "1Cv8.1CD").is_file() for parent in path.parents):
+        raise SyncError("Создайте проект отдельно от папки файловой базы 1С.")
+    profile = local_catalog().directory
+    if profile == path or path in profile.parents:
+        raise SyncError("Каталог настроек 1c-sync должен находиться вне нового проекта.")
+
+
+def write_project_templates(root: Path, database_id: str) -> None:
+    app = Path(__file__).resolve().parents[1]
+    ignore = app / ".gitignore"
+    instructions = app / "templates/AGENTS.example.md"
+    if not ignore.is_file() or not instructions.is_file():
+        raise SyncError("Скопируйте 1c-sync целиком, включая .gitignore и templates/AGENTS.example.md.")
+    shutil.copyfile(ignore, root / ".gitignore")
+    template = instructions.read_text(encoding="utf-8-sig")
+    rules = re.sub(r"\bdemo\b", database_id, template)
+    rules = rules.replace("тестовую копию с id", "базу с id")
+    (root / "AGENTS.md").write_text(rules, encoding="utf-8")
+    (root / ".gitattributes").write_text("src/cf/** -text\n", encoding="ascii")
+
+
+def first_commit(project: Path, db: dict[str, Any], exported: dict[str, bytes]) -> None:
+    """Индексируем только дерево проверенной выгрузки и явный список шаблонов."""
+    source = db["configSrc"]
+    folder = project / source
+    for name, content in exported.items():
+        relative = PurePosixPath(name)
+        if any(part.casefold() in {".git", ".gitattributes", ".gitignore", ".gitmodules"} for part in relative.parts):
+            raise SyncError(f"Выгрузка содержит служебный файл Git: {name}. Проверьте источник.")
+        path = folder / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as file:
+            file.write(content)
+
+    ui_line(f"Создаю первый локальный коммит. Файлов конфигурации: {len(exported)}.")
+    public = [".gitignore", ".gitattributes", "AGENTS.md"]
+    run_git(project, ["add", "--", *public, source])
+    indexed = run_git(project, ["ls-files", "-z"]).split("\0")[:-1]
+    expected = {*public, *(source + "/" + name for name in exported)}
+    if {normalize("NFC", path) for path in indexed} != expected:
+        raise SyncError("Состав индекса отличается от XML и шаблонов. Проверьте исключения Git и настройку фильтров.")
+    run_git(project, ["commit", "--quiet", "-m", "Первая выгрузка основной конфигурации 1С"])
+    head = git_head(project)
+    if run_git(project, ["status", "--porcelain"]).strip():
+        raise SyncError("После первого коммита остались изменения. Сверка остановлена.")
+    if any(compare_trees(committed_config(project, head, source), exported, platform_defaults=False).values()):
+        raise SyncError("XML в первом коммите отличается от выгрузки. Проверьте фильтры Git.")
+    save_sync_point(project, db["id"], head, git_branch(project), target(project, db))
+
+
+def create_repository(root: Path, db: dict[str, Any], skills: Path | None, password: str) -> None:
+    """Собираем в закрытой соседней папке. Одна выгрузка служит снимком и источником коммита."""
+    if any(os.getenv(v) for v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")):
+        raise SyncError("Для нового проекта запустите 1c-sync в отдельном терминале вне обработчиков Git.")
+    check_empty_folder(root)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".1c-sync-new-", dir=root.parent) as tmp:
+        project = Path(tmp).resolve() / "project"
+        project.mkdir(mode=0o700)
+        print("1 из 3  ·  Готовлю Git и инструкции OpenCode…", flush=True)
+        run_git(project, ["init", "-q", "--template=", "-b", "main"])
+        if not run_git(project, ["var", "GIT_AUTHOR_IDENT"], allowed=(0, 128)).strip():
+            ui_line("Для первого коммита Git нужны имя автора и почта. Настройки будут локальными.")
+            for key, label in (("user.name", "Имя автора Git"), ("user.email", "Почта автора Git")):
+                run_git(project, ["config", "--local", key, ask(label, required=True)])
+        write_project_templates(project, db["id"])
+        settings = {"default": db["id"], "databases": [db]}
+        save_project(project, {"databases": []}, settings)
+
+        print("2 из 3  ·  Получаю конфигурацию из 1С. Для ЗУП и ERP это может занять время…", flush=True)
+        database = select_database(project, settings, db["id"])
+        if password:
+            # До успешной сверки пароль есть только в памяти этого запуска.
+            database["password"] = SESSION + secrets.token_hex(16)
+            remember_password(project, database, password)
+        try:
+            exported = checked_dump(project, database, skills, full=True)
+        finally:
+            if password:
+                session_passwords.pop(credential_key(project, database), None)
+        print("3 из 3  ·  Сверяю XML и сохраняю первую версию…", flush=True)
+        first_commit(project, database, exported)
+
+        check_empty_folder(root)
+        if password:
+            try:
+                remember_password(root, db, password)
+            except SyncError as error:
+                if not db["password"].startswith(VAULT):
+                    raise
+                ui_line(f"Не удалось запомнить пароль. {error}", style="1;33")
+                ui_line("Выгрузка готова. Для следующего запуска можно настроить хранилище в пункте 9.")
+                if not ask_yes("Сохранить проект и использовать пароль до выхода из программы"):
+                    raise CancelSetup
+                session = {**db, "password": SESSION + secrets.token_hex(16)}
+                save_project(project, settings, {**settings, "databases": [session]}, login=(session, password))
+        with local_catalog().edit() as data:
+            catalog.register(data["projects"], db["id"], root)
+            check_empty_folder(root)
+            if os.name == "nt" and root.exists():
+                # В Windows rename требует отсутствия адресата. rmdir защищает от непустой папки.
+                root.rmdir()
+            project.rename(root)
+
+
+def new_project(skills: Path | None) -> Path:
+    db = select_source()
+    section("2 из 3  ·  Папка проекта и вход в 1С")
+    ui_line("Задайте путь к новой или пустой папке проекта, например ~/Проекты/ZUP.")
+    raw = unquote_path(ask("Папка нового проекта", required=True))
+    destination = Path(raw).expanduser()
+    if destination.is_symlink():
+        raise SyncError("Для проекта нужна обычная папка. Проверьте ссылку.")
+    root = configured_path(Path.cwd(), raw)
+    check_empty_folder(root)
+    entries = local_catalog().read()["projects"]
+    if catalog.by_path(entries, root):
+        raise SyncError("Этот путь уже зарегистрирован. Выберите другую папку или проверьте каталог проектов.")
+    alias = available_project_id(entries, root)
+    db.update(id=alias, configSrc="src/cf")
+    if any(char in str(db.get(key, "")) for key in ("server", "ref") for char in '";\r\n'):
+        raise SyncError("Введите адрес сервера и имя базы в отдельных полях без строки подключения.")
+    skill_script("db-dump-xml", skills)
+    platform_field(Path.cwd(), db, immediate=True)
+    user = ask("Пользователь 1С (Enter — автоматически)")
+    password = ""
+    if user:
+        db["user"] = user
+        password = new_password(db)
+        if password:
+            protect_platform_args(db)
+    selected = {**db, "v8path": db.get("v8path") or profile_option("v8path")}
+    connection_arguments(selected, root)
+
+    section("3 из 3  ·  Проверьте адрес перед выгрузкой")
+    show_database(root, selected, draft=True)
+    field("Проект", root)
+    field("Git", "Ветка main, локальный коммит с XML, .gitignore, .gitattributes и AGENTS.md")
+    field("Вход в 1С", db.get("user") or "автоматически")
+    field("Имя проекта", f"@{alias}")
+    ui_line("1С → файлы проекта. Будет прочитана основная конфигурация. Данные и расширения в проект не входят.")
+    ui_line("Настройки подключения и служебный снимок останутся на этом компьютере.")
+    if not ask_yes("Выгрузить XML и создать локальный проект"):
+        raise CancelSetup
+
+    create_repository(root, db, skills, password)
+    print()
+    heading("Проект создан")
+    field("Каталог", root)
+    field("Точка сверки", git_head(root)[:12])
+    ui_line("В GitHub Desktop выберите File → Add Local Repository и укажите папку проекта.")
+    ui_line("Для OpenCode откройте эту же папку и введите opencode в терминале.")
+    return root
 
 
 def pick_database(root: Path, project: dict[str, Any]) -> str | None:
@@ -3062,7 +3401,7 @@ def project_hub(skills: Path | None) -> tuple[Path, str | None] | None:
         entries = project_summaries(local_catalog().read())
         display_projects(entries)
         section("Открыть")
-        actions(("+", "Подключить проект"), ("С", "Найти проекты в папке"),
+        actions(("Н", "Создать проект из базы 1С"), ("+", "Подключить проект"), ("С", "Найти проекты в папке"),
                 ("Б", "Поиск по всем базам"), ("И", "Скрипты и настройки"))
         section("Управление")
         actions(("П", "Исправить путь"), ("-", "Убрать из списка"), (9, "Помощь"), (0, "Выход"))
@@ -3073,6 +3412,8 @@ def project_hub(skills: Path | None) -> tuple[Path, str | None] | None:
         if not value:
             print("Выберите проект явно, например 1, либо введите Б для поиска базы.")
             continue
+        if value in ("н", "n", "h", "new"):
+            return new_project(skills), None
         if value == "+":
             path = unquote_path(ask("Путь к Git-проекту с XML", required=True))
             return connect_project(Path(path)), None
@@ -3113,7 +3454,7 @@ def interactive_menu(parser: argparse.ArgumentParser, directory: str | None, ski
     if root is None and (Path.cwd() / ".v8-project.json").is_file() and len(store.read()["projects"]) < 2:
         root = git_project(Path.cwd())
     if root is None and not store.read()["projects"]:
-        root = choose_project()
+        root = choose_project(skills)
         if root is None and not store.read()["projects"]:
             return 0
     while True:
@@ -3282,7 +3623,8 @@ TITLES = {
     "dump": "Конфигуратор → файлы проекта. Показать изменения и удаления.",
 }
 GUIDE = """Первый запуск
-  Выберите Git-проект с XML и тестовую копию базы. Проверьте адрес и каталог XML.
+  Для нового проекта нажмите Н в каталоге. Введите + для ручного ввода базы.
+  Для готового Git-проекта выберите его папку. Проверьте адрес и папку XML.
   status показывает состояние Git. init сверяет три версии и сохраняет точку
   отсчёта для выбранной базы только при совпадении.
 
@@ -3300,7 +3642,7 @@ GUIDE = """Первый запуск
   init, когда база, файлы и коммит совпадут.
   У каждой базы свой исходный коммит. Для смены базы выберите её заново."""
 DETAILS = {
-    "menu": "Выберите проект или найдите базу через Б. 11 — запуск скрипта, 12 — смена проекта.",
+    "menu": "Н — создать проект из базы 1С, Б — поиск баз. 11 — запуск скрипта, 12 — смена проекта.",
     "bases": "Выберите id из списка для status или откройте menu, чтобы добавить базу.",
     "status": "Работает без запуска 1С. При первом запуске перейдите к init. Если есть изменения в Git, откройте plan.",
     "init": "Начните с тестовой копии. При совпадении сохранится .sync/state.json. Далее выполните status и plan.",
@@ -3513,6 +3855,8 @@ def main(argv: list[str] | None = None) -> int:
     except (AppError, OSError, UnicodeError) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 2
+    finally:
+        session_passwords.clear()
 
 
 if __name__ == "__main__":

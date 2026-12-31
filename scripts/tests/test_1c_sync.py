@@ -1,4 +1,3 @@
-from contextlib import redirect_stdout
 import io
 import json
 import os
@@ -9,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from xml.etree import ElementTree as ET
 from unittest.mock import patch
 
@@ -298,6 +298,350 @@ class GitRepositoryTestCase(unittest.TestCase):
 
     def save_base(self, commit=None):
         sync["save_database_state"](self.root, "test", {"commit": commit or self.first, "branch": "main"})
+
+
+class NewProjectTests(GitRepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        # Не читать список запуска, настройки Git и пароли реального пользователя.
+        space = TemporaryDirectory(prefix="1c-sync-onboard-")
+        self.addCleanup(space.cleanup)
+        self.space = Path(space.name).resolve()
+        profile = self.space / "Дом"
+        profile.mkdir()
+        self.start = profile / ".1C/1CEStart"
+        self.start.mkdir(parents=True)
+        self.target = self.space / "ЗУП и кадры"
+        self.file_base = self.space / "Копия ЗУП"
+        self.file_base.mkdir()
+        (self.file_base / "1Cv8.1CD").write_bytes(b"synthetic-database")
+        env = patch.dict(os.environ, HOME=str(profile), USERPROFILE=str(profile), APPDATA=str(profile),
+                         GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test",
+                         GIT_AUTHOR_EMAIL="test@example.test", GIT_COMMITTER_NAME="Test",
+                         GIT_COMMITTER_EMAIL="test@example.test")
+        env.start()
+        self.addCleanup(env.stop)
+        self.skills = self.space / "Навыки 1С"
+        self.skill = self.skills / "db-dump-xml/scripts/db-dump-xml.py"
+        self.skill.parent.mkdir(parents=True)
+        self.skill.write_text(r'''
+from pathlib import Path
+import os, sys
+args = sys.argv[1:]
+def arg(key):
+    return args[args.index(key)+1]
+assert arg("-Mode") == "Full" and "-UpdateDB" not in args
+assert not any("test-credential" in item for item in args)
+if "-Password" in args:
+    ref = arg("-Password")
+    assert ref.startswith("secret://env/")
+    assert os.environ[ref.split("/")[-1]] == "test-credential"
+if "-InfoBasePath" in args:
+    assert Path(arg("-InfoBasePath")).is_absolute()
+else:
+    assert arg("-InfoBaseServer") == "srv01:1541" and arg("-InfoBaseRef") == "ZUP_Test"
+    assert arg("-UserName") == "Тестовый пользователь"
+with (Path(__file__).parents[2] / "calls").open("a") as out:
+    out.write("full\n")
+destination = Path(arg("-ConfigDir"))
+assert destination.is_dir() and not list(destination.iterdir())
+(destination / "Configuration.xml").write_bytes(b"<MD><Configuration/></MD>")
+service = b'<ConfigDumpInfo format="Hierarchical"><ConfigVersions><Metadata id="42" name="Configuration.Synthetic" configVersion="1"/></ConfigVersions></ConfigDumpInfo>'
+(destination / "ConfigDumpInfo.xml").write_bytes(service)
+part = destination / "CommonModules" / "Проверка" / "Ext"
+part.mkdir(parents=True)
+(part / "Module.bsl").write_bytes(b"// BSL\r\n")
+''', encoding="utf-8")
+
+    def wizard(self, *answers):
+        return self.cli("menu", "--skills-dir", str(self.skills), cwd=self.space,
+                        answers=["Н", *answers, "0"])
+
+    def resulting_git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.target), *args], encoding="utf-8").strip()
+
+    def manual(self):
+        return ["+", "ЗУП — тест", "1", str(self.file_base / "1Cv8.1CD"), str(self.target), "", ""]
+
+    def test_select_launcher_and_create_local_main_clean_and_registered(self):
+        text = f'[Бухгалтерия]\r\nConnect=Srvr="sql";Ref="acc";\r\n[ЗУП тест]\r\nConnect=File="{self.file_base}";Pwd="not-imported";\r\n'
+        (self.start / "ibases.v8i").write_text(text, encoding="utf-8-sig")
+        listing = self.space / "Список запуска.v8i"
+        listing.write_text(text, encoding="utf-8-sig")
+        result = self.wizard("ф", str(listing), "2", str(self.target), "", "", "да", "status", "plan")
+        self.assertIn("Проект создан", result.stdout)
+        self.assertNotIn("not-imported", result.stdout + result.stderr)
+        self.assertFalse(result.returncode)
+        self.assertEqual(self.resulting_git("branch", "--show-current"), "main")
+        self.assertEqual(self.resulting_git("rev-list", "--count", "HEAD"), "1")
+        self.assertFalse(self.resulting_git("status", "--short", "--untracked-files=all"))
+        self.assertFalse(self.resulting_git("remote"))
+        self.assertEqual(self.resulting_git("ls-files", ".sync", ".v8-project.json"), "")
+        self.assertEqual(self.resulting_git("ls-files", "src/cf/Configuration.xml"), "src/cf/Configuration.xml")
+        self.assertIn("status ЗУП-и-кадры", self.resulting_git("show", "HEAD:AGENTS.md"))
+        self.assertIn("ЗУП тест", result.stdout)
+        self.assertNotIn(str(self.file_base), self.resulting_git("show", "HEAD:AGENTS.md"))
+        settings = (self.target / ".v8-project.json").read_text(encoding="utf-8")
+        self.assertNotIn("not-imported", settings)
+        self.assertEqual(json.loads(settings)["databases"][0]["path"], str(self.file_base))
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+        self.assertEqual(len(list((self.target / ".sync/snapshots").glob("*/xml/ConfigDumpInfo.xml"))), 1)
+        plan = self.cli("plan", "ЗУП-и-кадры", "--json", "--project", "@ЗУП-и-кадры")
+        self.assertEqual(json.loads(plan.stdout)["count"], 0)
+        self.assertEqual(json.loads(plan.stdout)["base"], self.resulting_git("rev-parse", "HEAD"))
+        self.assertEqual(len(sync["local_catalog"]().read()["projects"]), 1)
+
+    def test_saved_login_reused_after_closing_menu_and_cancellation_does_not_save(self):
+        vault = {}
+
+        def store(key, password=None):
+            if password is None:
+                return vault[key]
+            vault[key] = password
+
+        runtime = sync["new_project"].__globals__
+        answers = [*self.manual()[:-1], "Проверка", "да", ""]
+        accepted = [*answers[:-1], "да"]
+        with patch.dict(runtime, use_vault=store, hidden_password=lambda: "test-credential"), \
+                patch("builtins.input", side_effect=[*answers, *accepted]), redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(sync["CancelSetup"]):
+                sync["new_project"](self.skills)
+            self.assertEqual(vault, {})
+            self.assertFalse(self.target.exists())
+            self.assertEqual(sync["new_project"](self.skills), self.target)
+            # Настройки перечитываются, пароль первой выгрузки уже удалён из памяти.
+            stored = sync["read_project"](self.target)
+            db = stored["databases"][0]
+            self.assertTrue(db["password"].startswith("secret://keyring/"))
+            self.assertFalse(sync["session_passwords"])
+            destination = self.space / "Тест входа"
+            destination.mkdir()
+            sync["run_database_skill"](self.target, db, self.skills, "db-dump-xml",
+                                       ["-Mode", "Full", "-ConfigDir", str(destination)])
+        self.assertEqual(len(vault), 1)
+        self.assertNotIn("test-credential", output.getvalue() + json.dumps(stored))
+        self.assertNotIn("test-credential", self.resulting_git("log", "-p", "--all"))
+
+    def test_unavailable_vault_can_keep_one_export_for_session_without_plaintext(self):
+        def blocked(*args):
+            raise sync["SyncError"]("Доступ к хранилищу закрыт")
+        runtime = sync["new_project"].__globals__
+        answers = [*self.manual()[:-1], "Проверка", "да", "да", "да"]
+        with patch.dict(runtime, use_vault=blocked, hidden_password=lambda: "test-credential", session_passwords={}), \
+                patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(sync["new_project"](self.skills), self.target)
+            db = sync["read_project"](self.target)["databases"][0]
+            self.assertTrue(db["password"].startswith("secret://session/"))
+            self.assertEqual(sync["access_password"](self.target, db), "test-credential")
+        self.assertIn("Доступ к хранилищу закрыт", output.getvalue())
+        self.assertNotIn("test-credential", output.getvalue() + json.dumps(db))
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+
+    def test_manual_server_no_password_in_arguments_outputs_git_or_settings(self):
+        self.target.mkdir()
+        self.cli("projects", "add", "old-project", str(self.root))
+        result = self.wizard("+", "Локальное имя", "2", "srv01:1541", "ZUP_Test", str(self.target),
+                             "", "Тестовый пользователь", "test-credential", "", "да")
+        self.assertIn("Проект создан", result.stdout)
+        settings = (self.target / ".v8-project.json").read_text(encoding="utf-8")
+        db = json.loads(settings)["databases"][0]
+        self.assertEqual((db["type"], db["name"], db["server"], db["ref"], db["user"]),
+                         ("server", "Локальное имя", "srv01:1541", "ZUP_Test", "Тестовый пользователь"))
+        self.assertTrue(db["password"].startswith("secret://session/"))
+        for content in [settings, result.stdout, result.stderr, sync["local_catalog"]().path.read_text(encoding="utf-8"),
+                        self.resulting_git("log", "-p", "--all"), (self.target / ".sync/state.json").read_text()]:
+            self.assertNotIn("test-credential", content)
+        self.assertNotIn("srv01", self.resulting_git("log", "-p", "--all"))
+
+    def test_cancel_or_platform_error_keeps_empty_folder_and_catalog(self):
+        self.target.mkdir()
+        self.wizard(*self.manual(), "")
+        self.assertFalse((self.skills / "calls").exists())
+        self.skill.write_text("raise SystemExit(4)", encoding="utf-8")
+        failure = self.wizard(*self.manual(), "да")
+        self.assertIn("db-dump-xml", failure.stderr)
+        self.assertFalse(list(self.target.iterdir()))
+        self.assertFalse(any(self.space.glob(".1c-sync-new-*")))
+        self.assertFalse(sync["local_catalog"]().read()["projects"])
+
+    def test_existing_folder_source_and_nested_git_are_protected(self):
+        self.target.mkdir()
+        (self.target / "Мой файл").write_bytes(b"keep")
+        for path in (self.target, self.root / "zup", self.file_base / "zup"):
+            with self.subTest(path=path):
+                result = self.wizard("+", "ЗУП", "1", str(self.file_base), str(path))
+                self.assertIn("Ошибка", result.stderr)
+                self.assertFalse((path / ".git").exists())
+        self.assertFalse((self.skills / "calls").exists())
+        self.assertEqual((self.target / "Мой файл").read_bytes(), b"keep")
+
+    def test_invalid_export_and_ignored_private_file_block_commit(self):
+        original = self.skill.read_text(encoding="utf-8")
+        for suffix in ("(destination / 'Configuration.xml').write_bytes(b'broken')",
+                       "(destination / '1Cv8.1CD').write_bytes(b'private')"):
+            with self.subTest(script=suffix):
+                self.skill.write_text(original + "\n" + suffix + "\n", encoding="utf-8")
+                failed = self.wizard(*self.manual(), "да")
+                self.assertIn("Ошибка", failed.stderr)
+                self.assertFalse(self.target.exists())
+                self.assertFalse(sync["local_catalog"]().read()["projects"])
+
+    def test_manual_file_path_and_empty_password(self):
+        result = self.wizard(*self.manual(), "да")
+        self.assertIn("Проект создан", result.stdout)
+        db = sync["read_project"](self.target)["databases"][0]
+        self.assertEqual(db["name"], "ЗУП — тест")
+        self.assertNotIn("password", db)
+        self.assertEqual(db["path"], str(self.file_base))
+        self.assertEqual((self.file_base / "1Cv8.1CD").read_bytes(), b"synthetic-database")
+        self.assertFalse((self.file_base / ".git").exists())
+
+    def test_launcher_encoding_server_quotes_duplicates_and_unsupported_web(self):
+        text = ('[ЗУП]\nConnect=Srvr="srv01:1541";Ref="ЗУП тест";Usr="user";Pwd="private";\n'
+                '[ЗУП]\nConnect=File="/путь с ; и пробелом";\n'
+                '[ЗУП]\nConnect=WS="https://invalid.example";\n'
+                '[Другой]\nConnect=Srvr="server";Ref="bad";Ref="duplicate";\n')
+        lists = []
+        for codec in ("utf-8-sig", "cp1251", "utf-16"):
+            name = self.space / (codec + ".v8i")
+            name.write_text(text, encoding=codec)
+            lists.append(name)
+        self.assertEqual(sync["catalog"].launcher_bases(lists), [
+            {"name": "ЗУП", "type": "server", "server": "srv01:1541", "ref": "ЗУП тест"},
+            {"name": "ЗУП", "type": "file", "path": "/путь с ; и пробелом"},
+        ])
+
+    def test_launcher_locations_on_mac_windows_linux(self):
+        home = self.space / "Дом"
+        for system, location in (("darwin", home / ".1C/1CEStart"), ("linux", home / ".1C/1cestart"),
+                                 ("win32", home / "AppData/Roaming/1C/1CEStart")):
+            with self.subTest(system=system), patch.object(sys, "platform", system), \
+                    patch.object(Path, "home", return_value=home), patch.dict(os.environ, APPDATA=str(home/"AppData/Roaming")):
+                location.mkdir(parents=True, exist_ok=True)
+                file = location / "ibases.v8i"
+                file.touch()
+                self.assertIn(file, sync["catalog"].launcher_files())
+
+
+class LoginTests(GitRepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.vault = {}
+        self.db = self.project["databases"][0]
+        self.db.update(user="Проверка")
+        self.write("base/1Cv8.1CD", b"")
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        self.before = (self.root / ".v8-project.json").read_bytes()
+        self.login = sync["edit_database"].__globals__
+
+    def store(self, key, password=None):
+        if password is None:
+            return self.vault[key]
+        self.vault[key] = password
+
+    def edit_login(self, provider):
+        answers = ["", "", "", "", "да", "", "", "", "", "*", "да", "да"]
+        with patch.dict(self.login, use_vault=provider, hidden_password=lambda: "test-credential"), \
+                patch("builtins.input", side_effect=answers):
+            sync["edit_database"](self.root, self.project, "test")
+
+    def test_set_password_for_one_base_and_open_again_using_only_its_reference(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.edit_login(self.store)
+        saved = sync["read_project"](self.root)
+        changed = saved["databases"][0]
+        self.assertEqual(saved["databases"][1], self.project["databases"][1])
+        self.assertTrue(changed["password"].startswith("secret://keyring/"))
+        self.assertTrue(changed["secureCommandLine"])
+        with patch.dict(self.login, use_vault=self.store):
+            self.assertEqual(sync["access_password"](self.root, changed), "test-credential")
+        for field in ("user", "path"):
+            self.assertNotEqual(sync["credential_key"](self.root, changed),
+                                sync["credential_key"](self.root, {**changed, field: "Другой"}))
+        self.assertNotIn("test-credential", output.getvalue() + self.settings.read_text(encoding="utf-8"))
+        self.assertFalse(self.git("status", "--short", "--", ".v8-project.json", ".sync"))
+
+    @property
+    def settings(self):
+        return self.root / ".v8-project.json"
+
+    def test_changed_address_asks_for_new_login_and_uses_project_platform(self):
+        self.db.update(password="secret://keyring/" + "a" * 32)
+        self.project["v8path"] = "ibcmd.exe"
+        self.write("second/1Cv8.1CD", b"")
+        self.write(".v8-project.json", json.dumps(self.project).encode())
+        answers = ["", "", "second", "", "", "да", "да"]
+        with patch.dict(self.login, use_vault=self.store, hidden_password=lambda: "new-credential"), \
+                patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()):
+            sync["edit_database"](self.root, self.project, "test")
+            changed = sync["read_project"](self.root)["databases"][0]
+            self.assertNotEqual(changed["password"], self.db["password"])
+            self.assertEqual(sync["access_password"](self.root, changed), "new-credential")
+            self.assertFalse(changed["secureCommandLine"])
+
+    def test_unavailable_vault_keeps_original_settings_and_hides_provider_details(self):
+        def blocked(*args):
+            raise sync["SyncError"]("Доступ к хранилищу закрыт")
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(sync["SyncError"]):
+            self.edit_login(blocked)
+        self.assertEqual(self.settings.read_bytes(), self.before)
+        self.assertNotIn("test-credential", output.getvalue())
+
+    def test_legacy_and_vault_variables_do_not_reach_argv_or_child_logs(self):
+        self.write("base/1Cv8.1CD", b"")
+        self.write("mock/db-dump-xml/scripts/db-dump-xml.py", b"""
+import sys, os
+ref = sys.argv[sys.argv.index('-Password') + 1]
+assert ref.startswith("secret://env/") and "old-credential" not in repr(sys.argv)
+print(os.environ[ref.split('/')[-1]])
+print(os.environ[ref.split('/')[-1]], file=sys.stderr)
+sys.exit(2)
+""")
+        for value in ("old-credential", "secret://keyring/" + "a" * 32):
+            with self.subTest(value=value[:3]), patch.dict(self.login, use_vault=lambda key:"old-credential"), \
+                    redirect_stderr(io.StringIO()) as log:
+                with self.assertRaises(sync["SyncError"]):
+                    sync["run_database_skill"](self.root, {**self.db, "password":value}, self.root / "mock",
+                                               "db-dump-xml", [])
+                self.assertIn("***", log.getvalue())
+                self.assertNotIn("old-credential", log.getvalue())
+        self.assertFalse(any(value == "old-credential" for value in os.environ.values()))
+
+    def test_hidden_input_preserves_whitespace_and_aborts_if_terminal_echoes(self):
+        import getpass
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(getpass, "getpass", side_effect=["  пример ", getpass.GetPassWarning()]):
+            self.assertEqual(sync["hidden_password"](), "  пример ")
+            with self.assertRaises(sync["SyncError"]):
+                sync["hidden_password"]()
+
+    def test_secret_store_does_not_consult_an_untrusted_file_provider(self):
+        import sync_credentials as vault
+        from types import ModuleType
+        for platform, backend, key in [("win32", "Windows", "WinVaultKeyring"),
+                                       ("linux", "SecretService", "Keyring")]:
+            module = ModuleType("keyring.backends." + backend)
+            values = {}
+            class Fake:
+                def get_password(self, service, key):
+                    return values.get((service, key))
+
+                def set_password(self, service, key, value):
+                    values[(service, key)] = value
+            setattr(module, key, Fake)
+            with self.subTest(backend=backend), patch.dict(sys.modules, {module.__name__:module}), \
+                    patch.object(sys, "platform", platform):
+                vault.vault("qa", "test-credential")
+                self.assertEqual(vault.vault("qa"), "test-credential")
+                with self.assertRaises(vault.StoreError):
+                    vault.vault("missing")
+        with patch.object(sys, "platform", "darwin"), patch.object(vault, "_mac_keychain", side_effect=[None, "pass"]):
+            vault.vault("demo", "pass")
+            self.assertEqual(vault.vault("demo"), "pass")
+        with patch.object(sys, "platform", "darwin"), patch.object(vault, "_mac_keychain", side_effect=ValueError("private")):
+            with self.assertRaises(vault.StoreError) as error:
+                vault.vault("demo", "private")
+            self.assertNotIn("private", str(error.exception))
 
 
 class CatalogTests(GitRepositoryTestCase):

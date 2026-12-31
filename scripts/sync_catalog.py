@@ -19,6 +19,72 @@ class CatalogError(RuntimeError):
     pass
 
 
+def launcher_files() -> list[Path]:
+    """Проверяем только известные адреса списка текущего пользователя."""
+    home = Path.home()
+    if sys.platform == "win32":
+        folders = [Path(os.getenv("APPDATA") or home / "AppData/Roaming") / "1C"]
+    else:
+        folders = [home / ".1C"]
+        if sys.platform == "darwin":
+            folders.append(home / "Library/Application Support/1C")
+    return [folder / sub / "ibases.v8i" for folder in folders
+            for sub in ("1CEStart", "1cestart") if (folder / sub / "ibases.v8i").is_file()]
+
+
+def parse_connection(value: str) -> dict[str, str] | None:
+    """Из строки Connect нужны только File либо Srvr и Ref. Прочие ключи отбрасываем."""
+    parts = {}
+    while value:
+        match = re.match(r'\s*(\w+)\s*=\s*(?:"((?:[^"]|"")*)"|([^";]*))\s*(?:;|$)', value)
+        if not match:
+            return None
+        key, quoted, plain = match.groups()
+        key = key.casefold()
+        if key in {"file", "srvr", "ref", "ws"}:
+            if key in parts:
+                return None
+            parts[key] = quoted.replace('""', '"') if quoted is not None else plain.strip()
+        value = value[match.end():].strip()
+    if "ws" in parts:
+        return None
+    if parts.get("file") and len(parts) == 1:
+        return {"type": "file", "path": parts["file"]}
+    if parts.get("srvr") and parts.get("ref") and len(parts) == 2:
+        return {"type": "server", "server": parts["srvr"], "ref": parts["ref"]}
+    return None
+
+
+def launcher_bases(paths: list[Path]) -> list[dict[str, str]]:
+    """В .v8i могут повторяться названия. Не сливаем разные адреса по имени."""
+    bases = []
+    seen = set()
+    for path in paths:
+        raw = path.read_bytes()
+        try:
+            encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+            lines = raw.decode(encoding).splitlines()
+        except UnicodeDecodeError:
+            lines = raw.decode("cp1251").splitlines()
+        name = ""
+        for line in lines:
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                name = line[1:-1].strip()
+                continue
+            key, _, connect = line.partition("=")
+            if not name or key.strip().casefold() != "connect":
+                continue
+            connection = parse_connection(connect.strip())
+            if connection and not any(ord(ch) < 32 for ch in name + "".join(connection.values())):
+                identity = (name, *connection.values())
+                if identity not in seen:
+                    bases.append({"name": name, **connection})
+                    seen.add(identity)
+            name = ""
+    return bases
+
+
 def profile_directory() -> Path:
     override = os.environ.get("ONEC_SYNC_HOME")
     if override:

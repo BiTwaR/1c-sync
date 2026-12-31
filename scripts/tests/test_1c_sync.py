@@ -1311,6 +1311,9 @@ output.write_bytes(b"synthetic")
                    ".sync/exports/a/Configuration.xml", "test.env.local.json", ".env.prod", "base/1Cv8.1CD",
                    "data/base.1cd", "private.CF", "private.cfe", "dump.DT", "log/test.log", "backup/source.xml",
                    "archive.zip", "archive.7z", "archive.tar.gz", "backup/Picture.zip",
+                   "ibases.v8i", "test/list.V8I", "ibases.v8i.bak", "1CEStart.cfg", "1cestart.cfg",
+                   ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".ssh/id_ed25519",
+                   "keys/client.p12", "keys/access.ppk", "vault.kdbx", "login.keychain-db",
                     "scripts/__pycache__/test.pyc", ".sync-load.txt", "local-data/credentials.txt"]
         public = ["src/cf/Configuration.xml", "src/cf/asset.zip", "src/cf/Items/example.7z",
                   "src/cf/A/B/C/data.tar.gz", "scripts/sync_catalog.py", "docs/demo.json", "README.md"]
@@ -1465,7 +1468,7 @@ class MenuTests(GitRepositoryTestCase):
                  "src/Моя конфигурация", "", "да"]
         second = ["8", "srv", "База на сервере", "2", "srv01:1541", "Разработка",
                   "src/Моя конфигурация", "да", "макет, тест2", "feature/*", "Платформа 1С/1cv8",
-                  "Иван Петров", "SYNC_PASS", "", "да"]
+                  "Пользователь Примера", "SYNC_PASS", "", "да"]
         result = self.cli(answers=["", *first, *second, "status", "7", "1", "status", "0"])
         self.assertIn("Копия базы", result.stdout)
         self.assertIn("srv01:1541/Разработка", result.stdout)
@@ -1481,7 +1484,7 @@ class MenuTests(GitRepositoryTestCase):
         listed = self.cli("bases", "--json").stdout
         self.assertEqual(len(json.loads(listed)["databases"]), 2)
         self.assertNotIn("SYNC_PASS", listed)
-        self.assertNotIn("Иван Петров", listed)
+        self.assertNotIn("Пользователь Примера", listed)
         for item in (".sync/state.json", ".v8-project.json"):
             self.assertEqual(self.git("check-ignore", item), item)
         self.assertFalse((self.root / ".sync/state.json").exists())
@@ -1610,9 +1613,9 @@ class PortabilityTests(GitRepositoryTestCase):
     def test_native_paths_with_spaces_and_cyrillic_reach_skills_as_separate_arguments(self):
         self.write("Копия 1С/1Cv8.1CD", b"")
         db = {"id": "copy", "name": "Проверка 1С", "type": "file", "path": "Копия 1С",
-              "user": "Иван Орлов", "configSrc": "src/cf"}
+              "user": "Демо Файловая", "configSrc": "src/cf"}
         server = {"id": "remote", "type": "server", "server": "test:1541", "ref": "Учётная база",
-                  "user": "Анна", "configSrc": "src/cf"}
+                  "user": "Демо", "configSrc": "src/cf"}
         self.write("Навыки 1С/db-dump-xml/scripts/db-dump-xml.py", """
 from pathlib import Path
 import json
@@ -1638,11 +1641,11 @@ print("Готово", file=sys.stderr)
                 self.assertTrue(json.loads(result.stdout)["matched"])
                 args = json.loads((self.root / "received.json").read_text(encoding="utf-8"))
                 self.assertEqual(args[:6], ["-V8Path", str(executable_path),
-                                           "-InfoBasePath", str(self.root / "Копия 1С"), "-UserName", "Иван Орлов"])
+                                           "-InfoBasePath", str(self.root / "Копия 1С"), "-UserName", "Демо Файловая"])
         self.cli("init", "remote", "--json", "--skills-dir", "Навыки 1С")
         args = json.loads((self.root / "received.json").read_text(encoding="utf-8"))
         self.assertEqual(args[:6], ["-InfoBaseServer", "test:1541", "-InfoBaseRef", "Учётная база",
-                                    "-UserName", "Анна"])
+                                    "-UserName", "Демо"])
 
     def test_merge_platform_selection_and_designer_call_without_launching_1c(self):
         from types import SimpleNamespace

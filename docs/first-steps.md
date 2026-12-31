@@ -102,6 +102,13 @@ Git. Затем подключите копию к `1c-sync`. Когда пер�
    /.v8-project.json*
    /.sync/
    /1c-sync.local.json*
+   *.[vV]8[iI]*
+   1CEStart.cfg
+   1cestart.cfg
+   *.pem
+   *.key
+   *.p12
+   *.pfx
    .env
    .env.*
    *.1CD

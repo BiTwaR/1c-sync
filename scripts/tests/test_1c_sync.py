@@ -639,11 +639,17 @@ part.mkdir(parents=True)
 
     def test_1c_templates_and_modules_survive_common_and_personal_ignore_rules(self):
         ignore = self.space / "глобальные исключения"
-        ignore.write_text("*.xml\n*.bsl\n*.bin\n*.zip\nbuild/\n", encoding="utf-8")
+        ignore.write_text("*.xml\n*.bsl\n*.bin\n*.zip\n*.7z\n*.rar\n*.tar.gz\n*.xz\nbuild/\n", encoding="utf-8")
         cases = ["CommonTemplates/ДанныеПоставщика/Ext/Template.zip",
                  "Reports/Начисления/Templates/Схема/Ext/Template.bin",
                  "DataProcessors/Backup/Ext/ObjectModule.bsl", "CommonModules/Build/Ext/Module.bsl",
-                 "Catalogs/Архив.xml"]
+                 "Catalogs/Архив.xml",
+                 "Catalogs/ШаблоныПроцессов/Templates/Элементы/Ext/Template/Items/БлокРезолюция/Picture.zip",
+                 "Tasks/ЗадачаПоОбработкеДокумента/Forms/МоиЗадачи/Ext/Form/Items/ДлительнаяОперацияКартинка/Picture.zip",
+                 "Tasks/ЗадачаПоОбработкеДокумента/Forms/МоиЗадачиДляРабочегоСтола/Ext/Form/Items/ДлительнаяОперацияКартинка/Picture.zip",
+                 "Архив.zip", "Вложения/Picture.zip", "Templates/Архив/Ext/Данные.ZIP",
+                 "Reports/Архивы/Глубоко/Вложено/Данные.7z", "Ext/Вложения/Пример.tar.gz",
+                 "Catalogs/Настройки/Данные.rar", "Ext/Данные.tar.xz"]
         with self.skill.open("a", encoding="utf-8") as script:
             script.write(f"\nfor part in {cases!r}:\n    out = destination / part\n"
                          "    out.parent.mkdir(parents=True, exist_ok=True)\n    out.write_bytes(b'1C\\0\\r\\n')\n")
@@ -653,7 +659,10 @@ part.mkdir(parents=True)
         self.assertIn("Проект создан", result.stdout)
         for part in cases:
             self.assertEqual(self.resulting_git("show", "HEAD:src/cf/" + part), "1C\0")
-        for private in ("src/cf/Архив.zip", "src/cf/.env", "src/cf/.v8-project.json",
+        for private in ("src/cf/.env", "src/cf/.v8-project.json", "src/cf/.sync/Выгрузка.zip",
+                        "src/cf/1Cv8.1CD.zip", "src/cf/.secrets/Учётные данные.7z",
+                        "src/cf/Параметры/Файл.dt.zip", "src/cf/Параметры/Пароли.key",
+                        "src/other/Picture.zip", "archive.tar.gz", "backup/Picture.zip", "db.7z",
                         "src/cf/CommonTemplates/ДанныеПоставщика/Ext/Template.1CD"):
             self.assertEqual(self.resulting_git("-c", "core.quotePath=false", "check-ignore", "--", private), private)
         self.assertEqual(self.resulting_git("rev-list", "--count", "HEAD"), "1")
@@ -1301,8 +1310,10 @@ output.write_bytes(b"synthetic")
         private = ["1c-sync.local.json", "sub/.v8-project.json.bak", ".v8-project.json", ".sync/state.json",
                    ".sync/exports/a/Configuration.xml", "test.env.local.json", ".env.prod", "base/1Cv8.1CD",
                    "data/base.1cd", "private.CF", "private.cfe", "dump.DT", "log/test.log", "backup/source.xml",
-                   "archive.zip", "scripts/__pycache__/test.pyc", ".sync-load.txt", "local-data/credentials.txt"]
-        public = ["src/cf/Configuration.xml", "scripts/sync_catalog.py", "docs/demo.json", "README.md"]
+                   "archive.zip", "archive.7z", "archive.tar.gz", "backup/Picture.zip",
+                    "scripts/__pycache__/test.pyc", ".sync-load.txt", "local-data/credentials.txt"]
+        public = ["src/cf/Configuration.xml", "src/cf/asset.zip", "src/cf/Items/example.7z",
+                  "src/cf/A/B/C/data.tar.gz", "scripts/sync_catalog.py", "docs/demo.json", "README.md"]
         for file in private + public:
             self.write(file, b"example")
         self.git("add", "-A")

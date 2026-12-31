@@ -2843,9 +2843,15 @@ def select_source() -> dict[str, Any]:
         print("Выберите номер базы или введите + для ручного подключения.")
 
 
-def check_empty_folder(path: Path) -> None:
-    if path.is_symlink() or (path.exists() and (not path.is_dir() or any(path.iterdir()))):
+FolderContents = dict[str, tuple[int, ...]]
+
+
+def project_folder_contents(path: Path) -> FolderContents:
+    """Снимок верхнего уровня без чтения пользовательских файлов и обхода вложенных каталогов."""
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
         raise SyncError(f"Выберите новую или пустую папку. Указанный путь уже занят: {path}")
+    if path == Path.home().resolve() or path in Path(__file__).resolve().parents or path == path.parent:
+        raise SyncError("Укажите отдельную папку, предназначенную для этого проекта.")
     if any((parent / ".git").exists() or (parent / ".v8-project.json").exists() for parent in path.parents):
         raise SyncError("Выберите папку вне других проектов Git и 1c-sync.")
     if any((parent / "1Cv8.1CD").is_file() for parent in path.parents):
@@ -2853,6 +2859,69 @@ def check_empty_folder(path: Path) -> None:
     profile = local_catalog().directory
     if profile == path or path in profile.parents:
         raise SyncError("Каталог настроек 1c-sync должен находиться вне нового проекта.")
+    items = {}
+    if path.is_dir():
+        for entry in path.iterdir():
+            if entry.name == ".DS_Store" and not entry.is_symlink() and entry.is_file():
+                continue
+            if entry.name.casefold() in {".git", ".v8-project.json", ".sync", "1cv8.1cd", ".ds_store"}:
+                raise SyncError(f"В папке есть «{entry.name}». Выберите отдельную папку для нового проекта.")
+            info = entry.lstat()
+            items[entry.name] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+    return items
+
+
+def confirm_project_folder(root: Path) -> FolderContents:
+    items = project_folder_contents(root)
+    if items:
+        section("Папка проекта не пустая")
+        field("Папка", root)
+        field("Всего элементов", str(len(items)))
+        for name in sorted(items)[:6]:
+            ui_line(f"• {name!r}")
+        if len(items) > 6:
+            ui_line(f"Ещё {len(items) - 6}.")
+        ui_line("После выгрузки и сверки мастер перенесёт все файлы и подпапки в резервную папку "
+                "рядом с проектом. Скрытые файлы тоже будут перенесены. Путь к копии появится на экране.")
+        if not ask_yes("Очистить папку проекта с сохранением прежних файлов"):
+            raise SyncError(f"Выберите новую или пустую папку. Указанный путь уже занят: {root}")
+    return items
+
+
+def verify_project_folder(root: Path, expected: FolderContents) -> None:
+    if project_folder_contents(root) != expected:
+        raise SyncError(f"Содержимое папки изменилось. Проверьте её и запустите мастер заново: {root}")
+
+
+def install_project(project: Path, root: Path, expected: FolderContents) -> Path | None:
+    """Оставляем настройки Finder на месте. До конца переноса каждое действие можно отменить."""
+    verify_project_folder(root, expected)
+    if not root.exists():
+        project.rename(root)
+        return None
+
+    backup = None
+    with ExitStack() as undo:
+        if expected:
+            backup = Path(tempfile.mkdtemp(prefix=f"{root.name} — до 1c-sync — ", dir=root.parent))
+            undo.callback(backup.rmdir)
+            for name in expected:
+                original = root / name
+                saved = original.rename(backup / name)
+                undo.callback(saved.rename, original)
+            verify_project_folder(root, {})
+
+        # Установка по частям сохраняет сам каталог и .DS_Store. Git появляется последним.
+        for item in sorted(project.iterdir(), key=lambda p: (p.name == ".git", p.name)):
+            if item.name == ".DS_Store":
+                continue
+            dest = root / item.name
+            if dest.exists() or dest.is_symlink():
+                raise SyncError(f"В папке проекта появился новый файл или каталог: {dest}")
+            item.rename(dest)
+            undo.callback(dest.rename, item)
+        undo.pop_all()
+    return backup
 
 
 def write_project_templates(root: Path, database_id: str) -> None:
@@ -2898,12 +2967,13 @@ def first_commit(project: Path, db: dict[str, Any], exported: dict[str, bytes]) 
     save_sync_point(project, db["id"], head, git_branch(project), target(project, db))
 
 
-def create_repository(root: Path, db: dict[str, Any], skills: Path | None, password: str) -> None:
+def create_repository(root: Path, db: dict[str, Any], skills: Path | None, password: str,
+                      expected: FolderContents) -> Path | None:
     """Собираем в закрытой соседней папке. Одна выгрузка служит снимком и источником коммита."""
     if any(os.getenv(v) for v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
                                   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")):
         raise SyncError("Для нового проекта запустите 1c-sync в отдельном терминале вне обработчиков Git.")
-    check_empty_folder(root)
+    verify_project_folder(root, expected)
     root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".1c-sync-new-", dir=root.parent) as tmp:
         project = Path(tmp).resolve() / "project"
@@ -2932,7 +3002,7 @@ def create_repository(root: Path, db: dict[str, Any], skills: Path | None, passw
         print("3 из 3  ·  Сверяю XML и сохраняю первую версию…", flush=True)
         first_commit(project, database, exported)
 
-        check_empty_folder(root)
+        verify_project_folder(root, expected)
         if password:
             try:
                 remember_password(root, db, password)
@@ -2947,26 +3017,26 @@ def create_repository(root: Path, db: dict[str, Any], skills: Path | None, passw
                 save_project(project, settings, {**settings, "databases": [session]}, login=(session, password))
         with local_catalog().edit() as data:
             catalog.register(data["projects"], db["id"], root)
-            check_empty_folder(root)
-            if os.name == "nt" and root.exists():
-                # В Windows rename требует отсутствия адресата. rmdir защищает от непустой папки.
-                root.rmdir()
-            project.rename(root)
+            return install_project(project, root, expected)
 
 
 def new_project(skills: Path | None) -> Path:
     db = select_source()
     section("2 из 3  ·  Папка проекта и вход в 1С")
-    ui_line("Задайте путь к новой или пустой папке проекта, например ~/Проекты/ZUP.")
+    ui_line("Укажите отдельную папку для проекта, например ~/Проекты/ZUP.")
     raw = unquote_path(ask("Папка нового проекта", required=True))
     destination = Path(raw).expanduser()
     if destination.is_symlink():
         raise SyncError("Для проекта нужна обычная папка. Проверьте ссылку.")
     root = configured_path(Path.cwd(), raw)
-    check_empty_folder(root)
     entries = local_catalog().read()["projects"]
     if catalog.by_path(entries, root):
         raise SyncError("Этот путь уже зарегистрирован. Выберите другую папку или проверьте каталог проектов.")
+    if any(root in Path(entry["path"]).parents for entry in entries):
+        raise SyncError("Внутри уже есть подключённый проект. Укажите отдельную папку.")
+    if db.get("path") and root in Path(db["path"]).resolve().parents:
+        raise SyncError("Папка проекта содержит выбранную базу 1С. Укажите отдельную папку.")
+    expected = confirm_project_folder(root)
     alias = available_project_id(entries, root)
     db.update(id=alias, configSrc="src/cf")
     if any(char in str(db.get(key, "")) for key in ("server", "ref") for char in '";\r\n'):
@@ -2986,6 +3056,8 @@ def new_project(skills: Path | None) -> Path:
     section("3 из 3  ·  Проверьте адрес перед выгрузкой")
     show_database(root, selected, draft=True)
     field("Проект", root)
+    if expected:
+        field("Очистка", f"Будет перенесено в резервную папку рядом с проектом: {len(expected)}")
     field("Git", "Ветка main, локальный коммит с XML, .gitignore, .gitattributes и AGENTS.md")
     field("Вход в 1С", db.get("user") or "автоматически")
     field("Имя проекта", f"@{alias}")
@@ -2994,10 +3066,12 @@ def new_project(skills: Path | None) -> Path:
     if not ask_yes("Выгрузить XML и создать локальный проект"):
         raise CancelSetup
 
-    create_repository(root, db, skills, password)
+    backup = create_repository(root, db, skills, password, expected)
     print()
     heading("Проект создан")
     field("Каталог", root)
+    if backup:
+        field("Прежние файлы", backup)
     field("Точка сверки", git_head(root)[:12])
     ui_line("В GitHub Desktop выберите File → Add Local Repository и укажите папку проекта.")
     ui_line("Для OpenCode откройте эту же папку и введите opencode в терминале.")

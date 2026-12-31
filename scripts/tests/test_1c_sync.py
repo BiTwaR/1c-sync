@@ -464,6 +464,153 @@ part.mkdir(parents=True)
         self.assertFalse(any(self.space.glob(".1c-sync-new-*")))
         self.assertFalse(sync["local_catalog"]().read()["projects"])
 
+    def test_finder_metadata_stays_in_place_and_out_of_git(self):
+        self.target.mkdir()
+        finder = self.target / ".DS_Store"
+        finder.write_bytes(b"synthetic finder settings")
+        inode = finder.stat().st_ino
+        result = self.wizard(*self.manual(), "да", "status", "plan")
+        self.assertIn("Проект создан", result.stdout)
+        self.assertNotIn("Очистить папку", result.stdout)
+        self.assertEqual(finder.read_bytes(), b"synthetic finder settings")
+        self.assertEqual(finder.stat().st_ino, inode)
+        self.assertEqual(self.resulting_git("ls-files", ".DS_Store", ".v8-project.json", ".sync"), "")
+        self.assertFalse(self.resulting_git("status", "--short", "--untracked-files=all"))
+        self.assertEqual(self.resulting_git("rev-list", "--count", "HEAD"), "1")
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+
+    def test_cleanup_requires_explicit_consent_before_export(self):
+        self.target.mkdir()
+        (self.target / ".DS_Store").write_bytes(b"finder")
+        (self.target / ".env").write_bytes(b"keep")
+        for answer in ("", "нет"):
+            with self.subTest(answer=answer):
+                result = self.wizard(*self.manual()[:-2], answer)
+                self.assertIn("Очистить папку", result.stdout)
+                self.assertIn(".env", result.stdout)
+                self.assertIn("Указанный путь уже занят", result.stderr)
+                self.assertEqual((self.target / ".env").read_bytes(), b"keep")
+                self.assertEqual({p.name for p in self.target.iterdir()}, {".DS_Store", ".env"})
+        self.assertFalse((self.skills / "calls").exists())
+        self.assertFalse(sync["local_catalog"]().read()["projects"])
+
+    def test_confirmed_cleanup_preserves_old_tree_outside_repository(self):
+        self.target.mkdir()
+        (self.target / ".DS_Store").write_bytes(b"finder")
+        (self.target / ".env").write_bytes(b"private-synthetic-value")
+        extra = self.target / "src"
+        extra.mkdir()
+        (extra / "Пример.txt").write_bytes(b"keep")
+        result = self.wizard(*self.manual()[:-2], "да", "", "", "да")
+        self.assertIn("Проект создан", result.stdout)
+        backups = list(self.space.glob(self.target.name + " — до 1c-sync — *"))
+        self.assertEqual(len(backups), 1)
+        backup = backups[0]
+        self.assertIn(backup.name.split(" — ")[-1], result.stdout)
+        self.assertEqual((backup / ".env").read_bytes(), b"private-synthetic-value")
+        self.assertEqual((backup / "src" / "Пример.txt").read_bytes(), b"keep")
+        self.assertEqual((self.target / ".DS_Store").read_bytes(), b"finder")
+        self.assertFalse((self.target / ".env").exists())
+        self.assertFalse((self.target / "src/Пример.txt").exists())
+        self.assertTrue((self.target / "src/cf/Configuration.xml").is_file())
+        self.assertFalse(self.resulting_git("status", "--short", "--untracked-files=all"))
+        self.assertNotIn("private-synthetic-value", self.resulting_git("log", "-p", "--all"))
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+
+    def test_approved_cleanup_waits_for_confirmation_and_successful_export(self):
+        self.target.mkdir()
+        existing = self.target / "Сохранить.txt"
+        existing.write_bytes(b"keep")
+        self.wizard(*self.manual()[:-2], "да", "", "", "")
+        self.assertFalse((self.skills / "calls").exists())
+        self.skill.write_text("raise SystemExit(4)", encoding="utf-8")
+        failure = self.wizard(*self.manual()[:-2], "да", "", "", "да")
+        self.assertIn("db-dump-xml", failure.stderr)
+        self.assertEqual(list(self.target.iterdir()), [existing])
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertFalse(list(self.space.glob(self.target.name + " — до 1c-sync — *")))
+        self.assertFalse(sync["local_catalog"]().read()["projects"])
+
+    def test_protected_folders_never_offer_cleanup(self):
+        self.target.mkdir()
+        for name in (".git", ".v8-project.json", "1Cv8.1CD", ".sync"):
+            with self.subTest(name=name):
+                other = self.target / name
+                if name in (".git", ".sync"):
+                    other.mkdir()
+                else:
+                    other.write_bytes(b"keep")
+                result = self.wizard(*self.manual()[:-2], "да")
+                self.assertIn(name, result.stderr)
+                self.assertNotIn("Очистить папку", result.stdout)
+                if other.is_dir():
+                    other.rmdir()
+                else:
+                    self.assertEqual(other.read_bytes(), b"keep")
+                    other.unlink()
+        self.assertFalse((self.skills / "calls").exists())
+
+    def test_finder_filename_does_not_allow_a_directory_or_link(self):
+        self.target.mkdir()
+        finder = self.target / ".DS_Store"
+        finder.mkdir()
+        with self.assertRaises(sync["SyncError"]):
+            sync["project_folder_contents"](self.target)
+        if os.name != "nt":
+            finder.rmdir()
+            finder.symlink_to(self.file_base / "1Cv8.1CD")
+            with self.assertRaises(sync["SyncError"]):
+                sync["project_folder_contents"](self.target)
+
+    def test_new_file_during_export_prevents_installation(self):
+        self.target.mkdir()
+        (self.target / ".DS_Store").write_bytes(b"finder")
+        with self.skill.open("a", encoding="utf-8") as script:
+            script.write(f"\n(Path({str(self.target)!r}) / 'Мой файл').write_bytes(b'keep')\n")
+        result = self.wizard(*self.manual(), "да")
+        self.assertIn("Содержимое папки изменилось", result.stderr)
+        self.assertEqual((self.target / "Мой файл").read_bytes(), b"keep")
+        self.assertEqual({p.name for p in self.target.iterdir()}, {".DS_Store", "Мой файл"})
+        self.assertFalse(sync["local_catalog"]().read()["projects"])
+        self.assertFalse(any(self.space.glob(".1c-sync-new-*")))
+
+
+    def test_install_failure_restores_old_files_and_removes_partial_project(self):
+        self.target.mkdir()
+        (self.target / "src").mkdir()
+        (self.target / "src/Документ").write_bytes(b"keep")
+        (self.target / "AGENTS.md").write_bytes(b"previous")
+        expected = sync["project_folder_contents"](self.target)
+        staged = self.space / "staging"
+        staged.mkdir()
+        (staged / "src").mkdir()
+        (staged / ".git").mkdir()
+        (staged / "AGENTS.md").write_bytes(b"new")
+        original_rename = Path.rename
+
+        def fail_last(path, destination):
+            if path == staged / ".git":
+                raise OSError("Ошибка записи")
+            return original_rename(path, destination)
+
+        with patch.object(Path, "rename", fail_last), self.assertRaises(OSError):
+            sync["install_project"](staged, self.target, expected)
+        self.assertEqual((self.target / "src/Документ").read_bytes(), b"keep")
+        self.assertEqual((self.target / "AGENTS.md").read_bytes(), b"previous")
+        self.assertFalse((self.target / ".git").exists())
+        self.assertEqual((staged / "AGENTS.md").read_bytes(), b"new")
+        self.assertFalse(list(self.space.glob(self.target.name + " — до 1c-sync — *")))
+
+    def test_source_parent_cannot_be_cleared_even_if_it_looks_like_an_ordinary_folder(self):
+        directory = self.space / "Папка с базой"
+        directory.mkdir()
+        base = self.file_base.rename(directory / "Копия ЗУП")
+        result = self.wizard("+", "Локальная копия", "1", str(base), str(directory), "да")
+        self.assertIn("содержит выбранную базу", result.stderr)
+        self.assertNotIn("Очистить папку", result.stdout)
+        self.assertTrue((base / "1Cv8.1CD").exists())
+        self.assertFalse((self.skills / "calls").exists())
+
     def test_existing_folder_source_and_nested_git_are_protected(self):
         self.target.mkdir()
         (self.target / "Мой файл").write_bytes(b"keep")

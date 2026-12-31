@@ -361,14 +361,14 @@ part.mkdir(parents=True)
         return subprocess.check_output(["git", "-C", str(self.target), *args], encoding="utf-8").strip()
 
     def manual(self):
-        return ["+", "ЗУП — тест", "1", str(self.file_base / "1Cv8.1CD"), str(self.target), "", ""]
+        return ["+", "ЗУП — тест", "1", str(self.file_base / "1Cv8.1CD"), str(self.target), "", "", ""]
 
     def test_select_launcher_and_create_local_main_clean_and_registered(self):
         text = f'[Бухгалтерия]\r\nConnect=Srvr="sql";Ref="acc";\r\n[ЗУП тест]\r\nConnect=File="{self.file_base}";Pwd="not-imported";\r\n'
         (self.start / "ibases.v8i").write_text(text, encoding="utf-8-sig")
         listing = self.space / "Список запуска.v8i"
         listing.write_text(text, encoding="utf-8-sig")
-        result = self.wizard("ф", str(listing), "2", str(self.target), "", "", "да", "status", "plan")
+        result = self.wizard("ф", str(listing), "2", str(self.target), "", "", "", "да", "status", "plan")
         self.assertIn("Проект создан", result.stdout)
         self.assertNotIn("not-imported", result.stdout + result.stderr)
         self.assertFalse(result.returncode)
@@ -408,7 +408,7 @@ part.mkdir(parents=True)
                 sync["new_project"](self.skills)
             self.assertEqual(vault, {})
             self.assertFalse(self.target.exists())
-            self.assertEqual(sync["new_project"](self.skills), self.target)
+            self.assertEqual(sync["new_project"](self.skills)[0], self.target)
             # Настройки перечитываются, пароль первой выгрузки уже удалён из памяти.
             stored = sync["read_project"](self.target)
             db = stored["databases"][0]
@@ -429,7 +429,7 @@ part.mkdir(parents=True)
         answers = [*self.manual()[:-1], "Проверка", "да", "да", "да"]
         with patch.dict(runtime, use_vault=blocked, hidden_password=lambda: "test-credential", session_passwords={}), \
                 patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(sync["new_project"](self.skills), self.target)
+            self.assertEqual(sync["new_project"](self.skills)[0], self.target)
             db = sync["read_project"](self.target)["databases"][0]
             self.assertTrue(db["password"].startswith("secret://session/"))
             self.assertEqual(sync["access_password"](self.target, db), "test-credential")
@@ -441,7 +441,7 @@ part.mkdir(parents=True)
         self.target.mkdir()
         self.cli("projects", "add", "old-project", str(self.root))
         result = self.wizard("+", "Локальное имя", "2", "srv01:1541", "ZUP_Test", str(self.target),
-                             "", "Тестовый пользователь", "test-credential", "", "да")
+                             "", "", "Тестовый пользователь", "test-credential", "", "да")
         self.assertIn("Проект создан", result.stdout)
         settings = (self.target / ".v8-project.json").read_text(encoding="utf-8")
         db = json.loads(settings)["databases"][0]
@@ -616,7 +616,7 @@ part.mkdir(parents=True)
         (self.target / "Мой файл").write_bytes(b"keep")
         for path in (self.target, self.root / "zup", self.file_base / "zup"):
             with self.subTest(path=path):
-                result = self.wizard("+", "ЗУП", "1", str(self.file_base), str(path))
+                result = self.wizard("+", "ЗУП", "1", str(self.file_base), str(path), "")
                 self.assertIn("Ошибка", result.stderr)
                 self.assertFalse((path / ".git").exists())
         self.assertFalse((self.skills / "calls").exists())
@@ -630,8 +630,170 @@ part.mkdir(parents=True)
                 self.skill.write_text(original + "\n" + suffix + "\n", encoding="utf-8")
                 failed = self.wizard(*self.manual(), "да")
                 self.assertIn("Ошибка", failed.stderr)
+                if "private" in suffix:
+                    self.assertIn("src/cf/1Cv8.1CD", failed.stderr)
+                    self.assertIn(".gitignore", failed.stderr)
+                    self.assertIn("Пропущено: 1", failed.stderr)
                 self.assertFalse(self.target.exists())
                 self.assertFalse(sync["local_catalog"]().read()["projects"])
+
+    def test_1c_templates_and_modules_survive_common_and_personal_ignore_rules(self):
+        ignore = self.space / "глобальные исключения"
+        ignore.write_text("*.xml\n*.bsl\n*.bin\n*.zip\nbuild/\n", encoding="utf-8")
+        cases = ["CommonTemplates/ДанныеПоставщика/Ext/Template.zip",
+                 "Reports/Начисления/Templates/Схема/Ext/Template.bin",
+                 "DataProcessors/Backup/Ext/ObjectModule.bsl", "CommonModules/Build/Ext/Module.bsl",
+                 "Catalogs/Архив.xml"]
+        with self.skill.open("a", encoding="utf-8") as script:
+            script.write(f"\nfor part in {cases!r}:\n    out = destination / part\n"
+                         "    out.parent.mkdir(parents=True, exist_ok=True)\n    out.write_bytes(b'1C\\0\\r\\n')\n")
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile",
+                       GIT_CONFIG_VALUE_0=str(ignore)):
+            result = self.wizard(*self.manual(), "да")
+        self.assertIn("Проект создан", result.stdout)
+        for part in cases:
+            self.assertEqual(self.resulting_git("show", "HEAD:src/cf/" + part), "1C\0")
+        for private in ("src/cf/Архив.zip", "src/cf/.env", "src/cf/.v8-project.json",
+                        "src/cf/CommonTemplates/ДанныеПоставщика/Ext/Template.1CD"):
+            self.assertEqual(self.resulting_git("-c", "core.quotePath=false", "check-ignore", "--", private), private)
+        self.assertEqual(self.resulting_git("rev-list", "--count", "HEAD"), "1")
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+
+    def test_wizard_proposes_name_and_persists_edited_title_before_export(self):
+        answers = self.manual()
+        answers[-3] = "ЗУП КОРП"
+        result = self.wizard(*answers, "да")
+        self.assertIn("Имя проекта", result.stdout)
+        self.assertIn("ЗУП КОРП", result.stdout)
+        self.assertIn("@ЗУП-КОРП", result.stdout)
+        self.assertLess(result.stdout.index("ЗУП КОРП"), result.stdout.index("1 из 3  ·  Готовлю Git"))
+        record = sync["local_catalog"]().read()["projects"][0]
+        self.assertEqual(record["id"], "ЗУП-КОРП")
+        self.assertEqual(record["name"], "ЗУП КОРП")
+        self.assertEqual(Path(record["path"]), self.target)
+        settings = sync["read_project"](self.target)
+        self.assertEqual(settings["default"], "ЗУП-КОРП")
+        self.assertEqual(settings["databases"][0]["name"], "ЗУП — тест")
+        self.assertIn("status ЗУП-КОРП", self.resulting_git("show", "HEAD:AGENTS.md"))
+        self.assertIn("ЗУП КОРП", self.cli("projects").stdout)
+
+    def start_project(self):
+        answers = self.manual()
+        answers[-3] = "ЗУП"
+        self.assertIn("Проект создан", self.wizard(*answers, "да").stdout)
+        self.copy = self.space / "Копия для отдела кадров"
+        self.copy.mkdir()
+        (self.copy / "1Cv8.1CD").write_bytes(b"copy")
+        self.before = sync["read_project"](self.target)
+        self.head = self.resulting_git("rev-parse", "HEAD")
+        self.state = self.target / ".sync/state.json"
+        self.before_state = self.state.read_bytes()
+        self.second = ["+", "ЗУП проверка", "1", str(self.copy)]
+
+    def test_same_project_path_can_attach_another_base_and_init_only_that_base(self):
+        self.start_project()
+        result = self.wizard(*self.second, str(self.target), "1", "qa", "", "", "да", "да", "status")
+        self.assertIn("Такой проект уже есть", result.stdout)
+        self.assertIn("База добавлена", result.stdout)
+        self.assertIn("[qa]", result.stdout)
+        project = sync["read_project"](self.target)
+        self.assertEqual(project["default"], self.before["default"])
+        self.assertEqual(project["databases"][0], self.before["databases"][0])
+        self.assertEqual(project["databases"][1]["id"], "qa")
+        self.assertEqual(project["databases"][1]["path"], str(self.copy))
+        self.assertEqual(project["databases"][1]["configSrc"], "src/cf")
+        old = json.loads(self.before_state)["databases"]["ЗУП"]
+        points = json.loads(self.state.read_bytes())["databases"]
+        self.assertEqual(points["ЗУП"], old)
+        self.assertEqual(points["qa"]["commit"], self.head)
+        self.assertEqual(len(list((self.target / ".sync/snapshots").glob("*/xml/Configuration.xml"))), 2)
+        self.assertEqual(self.resulting_git("rev-parse", "HEAD"), self.head)
+        self.assertFalse(self.resulting_git("status", "--short"))
+        self.assertEqual(len(sync["local_catalog"]().read()["projects"]), 1)
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full", "full"])
+
+    def test_same_name_in_another_folder_offers_attach_without_export_or_commit(self):
+        self.start_project()
+        separate = self.space / "Другой путь"
+        result = self.wizard(*self.second, str(separate), "зуп", "1", "", "", "", "да", "")
+        self.assertIn("Такой проект уже есть", result.stdout)
+        self.assertIn("База добавлена", result.stdout)
+        self.assertFalse(separate.exists())
+        self.assertEqual(len(sync["read_project"](self.target)["databases"]), 2)
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+        self.assertEqual(self.state.read_bytes(), self.before_state)
+        self.assertEqual(self.resulting_git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.resulting_git("status", "--short"), "")
+
+    def test_existing_git_and_xml_are_recognized_from_disk_without_catalog_record(self):
+        self.start_project()
+        self.cli("projects", "remove", "ЗУП")
+        self.assertFalse(sync["local_catalog"]().read()["projects"])
+        result = self.wizard(*self.second, str(self.target), "1", "qa", "", "", "да", "")
+        self.assertIn("Такой проект уже есть", result.stdout)
+        self.assertIn("База добавлена", result.stdout)
+        self.assertNotIn("Очистить папку", result.stdout)
+        alias = sync["local_catalog"]().read()["projects"][0]["id"]
+        self.assertEqual(len(json.loads(self.cli("bases", "--project", "@" + alias, "--json").stdout)["databases"]), 2)
+        self.assertEqual(self.resulting_git("rev-parse", "HEAD"), self.head)
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+
+    def test_attachment_checks_aliases_and_keeps_settings_on_refusal(self):
+        self.start_project()
+        self.before["databases"][0]["aliases"] = ["check-qa"]
+        self.before["custom"] = "untouched"
+        path = self.target / ".v8-project.json"
+        path.write_text(json.dumps(self.before), encoding="utf-8")
+        original = path.read_bytes()
+        result = self.wizard(*self.second, "@ЗУП", "1", "CHECK-QA", "qa", "", "", "нет")
+        self.assertIn("уже используется", result.stdout)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.state.read_bytes(), self.before_state)
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+
+    def test_existing_name_can_be_changed_to_make_a_separate_repository(self):
+        self.start_project()
+        separate = self.space / "Другой путь"
+        result = self.wizard(*self.second, str(separate), "ЗУП", "2", "ЗУП Тест", "", "", "да")
+        self.assertIn("Проект создан", result.stdout)
+        self.assertEqual(sync["read_project"](separate)["default"], "ЗУП-Тест")
+        self.assertEqual(sync["read_project"](self.target), self.before)
+        self.assertEqual(self.resulting_git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(len(sync["local_catalog"]().read()["projects"]), 2)
+
+    def test_same_path_can_switch_to_sibling_with_new_name(self):
+        self.start_project()
+        result = self.wizard(*self.second, str(self.target), "2", "Другая", "", "", "", "да")
+        self.assertIn("Проект создан", result.stdout)
+        self.assertEqual(sync["read_project"](self.space / "Другая")["default"], "Другая")
+        self.assertEqual(sync["read_project"](self.target), self.before)
+
+    def test_duplicate_address_rejected_and_cancel_preserves_original_project(self):
+        self.start_project()
+        repeat = self.wizard(*self.manual()[:4], "@ЗУП", "1")
+        self.assertIn("уже подключена", repeat.stderr)
+        self.assertIn("ЗУП", repeat.stderr)
+        self.wizard(*self.second, str(self.target), "0")
+        self.wizard(*self.second, "@ЗУП", "1", "qa", "", "", "")
+        self.assertEqual(sync["read_project"](self.target), self.before)
+        self.assertEqual(self.state.read_bytes(), self.before_state)
+        self.assertEqual((self.skills / "calls").read_text().splitlines(), ["full"])
+
+    def test_attach_different_configuration_does_not_replace_shared_sources_or_mark_synced(self):
+        self.start_project()
+        src = self.target / "src/cf/Configuration.xml"
+        before_xml = src.read_bytes()
+        with self.skill.open("a", encoding="utf-8") as script:
+            script.write("\n(destination / 'Configuration.xml').write_bytes(b'<MD><Configuration name=\"other\"/></MD>')\n")
+        result = self.wizard(*self.second, "@ЗУП", "1", "qa", "", "", "да", "да")
+        self.assertIn("Расхождения выгрузки", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.state.read_bytes(), self.before_state)
+        self.assertEqual(src.read_bytes(), before_xml)
+        self.assertEqual(self.resulting_git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(len(sync["read_project"](self.target)["databases"]), 2)
+        self.assertFalse(self.resulting_git("status", "--short"))
+
 
     def test_manual_file_path_and_empty_password(self):
         result = self.wizard(*self.manual(), "да")

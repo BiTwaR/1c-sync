@@ -146,11 +146,13 @@ def config_source(root: Path, database: dict[str, Any]) -> Path:
     return path
 
 
-def run_git(root: Path, arguments: list[str], *, allowed: tuple[int, ...] = (0,)) -> str:
+def run_git(root: Path, arguments: list[str], *, allowed: tuple[int, ...] = (0,),
+            stdin: bytes | None = None) -> str:
     if not shutil.which("git"):
         raise SyncError("Не найден Git. Установите Git, проверьте git --version и заново откройте терминал.")
     result = subprocess.run(
         ["git", "-C", str(root), *arguments],
+        input=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -901,7 +903,7 @@ def save_sync_point(root: Path, database_id: str, head: str, branch: str, locati
     })
 
 
-def init_command(root: Path, database: dict[str, Any], args: argparse.Namespace) -> int:
+def init_command(root: Path, database: dict[str, Any], args: argparse.Namespace, *, brief: bool = False) -> int:
     head = git_head(root)
     db_id = database["id"]
     location = target(root, database)
@@ -932,7 +934,13 @@ def init_command(root: Path, database: dict[str, Any], args: argparse.Namespace)
         for name, diff in differences.items():
             if any(diff.values()):
                 print(f"Расхождения выгрузки относительно {name}:")
-                print_tree_difference(diff)
+                if brief:
+                    print(f"  Добавлено: {len(diff['added'])}, изменено: {len(diff['modified'])}, "
+                          f"удалено: {len(diff['deleted'])}.")
+                    for entry in islice((path for files in diff.values() for path in files), 3):
+                        print(f"    {entry}")
+                else:
+                    print_tree_difference(diff)
         print("Состояние синхронизации не изменено.")
     return 0 if matched else 1
 
@@ -2228,16 +2236,22 @@ def register_project(name: str, folder: Path, *, move: bool = False) -> dict[str
     return record
 
 
-def available_project_id(entries: list[dict[str, Any]], root: Path) -> str:
-    base = re.sub(r"[^\w.-]", "-", normalize("NFC", root.name)).strip("-.") or "project"
-    if base.isdecimal():
-        base = "project-" + base
+def short_id(title: str) -> str:
+    base = re.sub(r"[^\w.-]+", "-", normalize("NFC", title)).strip("-.") or "project"
+    return "project-" + base if base.isdecimal() else base
+
+
+def unique_id(base: str, reserved: set[str]) -> str:
     name = base
     index = 2
-    while any(catalog.key(e["id"]) == catalog.key(name) for e in entries):
+    while catalog.key(name) in reserved:
         name = f"{base}-{index}"
         index += 1
     return name
+
+
+def available_project_id(entries: list[dict[str, Any]], root: Path) -> str:
+    return unique_id(short_id(root.name), {catalog.key(e["id"]) for e in entries})
 
 
 def remember_open(root: Path) -> str:
@@ -2257,6 +2271,8 @@ def project_summaries(data: dict[str, Any]) -> list[dict[str, Any]]:
     result = []
     for record in catalog.recent(data):
         row = {key: record.get(key) for key in ("id", "path", "lastOpened")}
+        if record.get("name"):
+            row["name"] = record["name"]
         try:
             root = registered_root(record)
             row["count"] = len(project_settings(root)["databases"])
@@ -2379,7 +2395,8 @@ def display_projects(entries: list[dict[str, Any]]) -> None:
             stamp = datetime.fromisoformat(date).astimezone().strftime("%d.%m.%Y %H:%M") if date else "ещё не открывали"
             info = f"баз: {item['count']}  |  {item['branch']}  |  {stamp}"
         print()
-        option(number, f"@{item['id']}")
+        label = f"@{item['id']}"
+        option(number, f"{item['name']}  ·  {label}" if item.get("name") else label)
         ui_line(str(info), 7, style="2")
         ui_line(item["path"], 7)
 
@@ -2479,14 +2496,14 @@ def unquote_path(value: str) -> str:
     return value
 
 
-def choose_project(skills: Path | None = None) -> Path | None:
+def choose_project(skills: Path | None = None) -> tuple[Path, str | None] | None:
     if not shutil.which("git"):
         raise SyncError("Установите Git и проверьте git --version в новом терминале.")
     directory = Path.cwd()
     if any((path / ".v8-project.json").is_file() for path in (directory, *directory.parents)):
         project = git_project(directory)
         if (project / ".v8-project.json").is_file():
-            return project
+            return project, None
     heading("Первый запуск")
     print()
     ui_line("Есть база 1С? Введите Н. Есть готовый Git-проект с XML? Укажите путь к его корневой папке.")
@@ -2518,7 +2535,7 @@ def choose_project(skills: Path | None = None) -> Path | None:
         if answer == "0":
             return None
         try:
-            return git_project(Path(unquote_path(answer)))
+            return git_project(Path(unquote_path(answer))), None
         except (SyncError, OSError) as error:
             print(f"Ошибка: {error}")
 
@@ -2750,22 +2767,12 @@ def edit_database(root: Path, project: dict[str, Any], active: str | None = None
         print(f"Постоянный id: {active}. После смены адреса или XML выполните init.")
     else:
         index = len(entries)
-        while True:
-            key = ask("Короткий id для команд, например demo", required=True)
-            if not re.fullmatch(r"[\w][\w.-]*", key) or key == "0":
-                print("Начните с буквы или цифры. Допустимы также _, точка и дефис. 0 — выход.")
-            elif any(key.casefold() in {str(item.get("name", "")).casefold(), item["id"].casefold(),
-                                        *(a.casefold() for a in item.get("aliases", []))} for item in entries):
-                print("Этот id, псевдоним или имя уже используется. Выберите другой id.")
-            else:
-                break
-        db = {"id": key}
+        db = {"id": database_id_prompt(entries)}
         entries.append(db)
     entries[index] = db
     db["name"] = ask("Название базы", db.get("name") or db["id"], required=True)
     connection_fields(root, db)
-    suggested = db.get("configSrc") or next((p for p in ("src/cf", "src/config", "src", "cf")
-                                             if (root / p / CONFIGURATION).is_file()), "")
+    suggested = db.get("configSrc") or xml_folder_hint(root)
     db["configSrc"] = ask_path(root, "Папка XML с Configuration.xml внутри проекта", suggested, CONFIGURATION)
     if ask_yes("Настроить пользователя, платформу, псевдонимы и ветки"):
         password = advanced_fields(root, db)
@@ -2938,6 +2945,35 @@ def write_project_templates(root: Path, database_id: str) -> None:
     (root / ".gitattributes").write_text("src/cf/** -text\n", encoding="ascii")
 
 
+def verify_first_index(project: Path, expected: set[str]) -> None:
+    """Сверяем полный список, даже если Git успешно добавил только часть дерева."""
+    indexed = run_git(project, ["ls-files", "-z"]).split("\0")[:-1]
+    actual = {normalize("NFC", path) for path in indexed}
+    if actual == expected and len(indexed) == len(expected):
+        return
+    lines = [f"Состав индекса отличается от выгрузки. Ожидалось файлов: {len(expected)}, "
+             f"в индексе: {len(indexed)}. Коммит отменён."]
+    missing = expected - actual
+    if missing:
+        lines.append(f"Пропущено: {len(missing)}. Примеры:")
+        for name in sorted(missing)[:5]:
+            reason = run_git(project, ["check-ignore", "--no-index", "-vz", "--stdin"], allowed=(0, 1),
+                             stdin=os.fsencode(name) + b"\0")
+            detail = reason.split("\0")
+            hint = ""
+            if len(detail) >= 4 and detail[2] and not detail[2].startswith("!"):
+                hint = f" — правило {detail[2]!r} в {Path(detail[0]).name}, строка {detail[1]}"
+            lines.append(f"  {name}{hint}")
+    extra = actual - expected
+    if extra:
+        lines.append(f"Лишних файлов: {len(extra)}. Примеры:")
+        lines.extend("  " + name for name in sorted(extra)[:5])
+    if len(actual) != len(indexed):
+        lines.append("Проверьте совпадающие имена файлов в разных представлениях Unicode.")
+    lines.append("Проверьте указанные пути и правила Git. Повторите создание проекта после исправления.")
+    raise SyncError("\n".join(lines))
+
+
 def first_commit(project: Path, db: dict[str, Any], exported: dict[str, bytes]) -> None:
     """Индексируем только дерево проверенной выгрузки и явный список шаблонов."""
     source = db["configSrc"]
@@ -2954,10 +2990,8 @@ def first_commit(project: Path, db: dict[str, Any], exported: dict[str, bytes]) 
     ui_line(f"Создаю первый локальный коммит. Файлов конфигурации: {len(exported)}.")
     public = [".gitignore", ".gitattributes", "AGENTS.md"]
     run_git(project, ["add", "--", *public, source])
-    indexed = run_git(project, ["ls-files", "-z"]).split("\0")[:-1]
     expected = {*public, *(source + "/" + name for name in exported)}
-    if {normalize("NFC", path) for path in indexed} != expected:
-        raise SyncError("Состав индекса отличается от XML и шаблонов. Проверьте исключения Git и настройку фильтров.")
+    verify_first_index(project, expected)
     run_git(project, ["commit", "--quiet", "-m", "Первая выгрузка основной конфигурации 1С"])
     head = git_head(project)
     if run_git(project, ["status", "--porcelain"]).strip():
@@ -2968,7 +3002,7 @@ def first_commit(project: Path, db: dict[str, Any], exported: dict[str, bytes]) 
 
 
 def create_repository(root: Path, db: dict[str, Any], skills: Path | None, password: str,
-                      expected: FolderContents) -> Path | None:
+                      expected: FolderContents, title: str) -> Path | None:
     """Собираем в закрытой соседней папке. Одна выгрузка служит снимком и источником коммита."""
     if any(os.getenv(v) for v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
                                   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")):
@@ -3016,32 +3050,174 @@ def create_repository(root: Path, db: dict[str, Any], skills: Path | None, passw
                 session = {**db, "password": SESSION + secrets.token_hex(16)}
                 save_project(project, settings, {**settings, "databases": [session]}, login=(session, password))
         with local_catalog().edit() as data:
-            catalog.register(data["projects"], db["id"], root)
+            entry = catalog.register(data["projects"], db["id"], root)
+            if title != db["id"]:
+                entry["name"] = title
             return install_project(project, root, expected)
 
 
-def new_project(skills: Path | None) -> Path:
+def xml_folder_hint(root: Path) -> str:
+    return next((part for part in ("src/cf", "src/config", "src", "cf")
+                 if (root / part / CONFIGURATION).is_file()), "")
+
+
+def wizard_destination(value: str) -> Path:
+    raw = unquote_path(value)
+    if Path(raw).expanduser().is_symlink():
+        raise SyncError("Для проекта нужна обычная папка. Проверьте ссылку.")
+    return configured_path(Path.cwd(), raw)
+
+
+def choose_destination(db: dict[str, Any]) -> tuple[Path, str, str, bool]:
+    """Проверяем и каталог на диске, и имена в профиле до обращения к 1С."""
+    entries = local_catalog().read()["projects"]
+    ui_line("Введите папку проекта или @имя для подключения ещё одной базы.")
+    raw = ask("Папка проекта, например ~/Проекты/ZUP", required=True)
+    if raw.startswith("@") and "/" not in raw and "\\" not in raw:
+        root = Path(catalog.lookup(entries, raw)["path"])
+    else:
+        root = wizard_destination(raw)
+    title = ""
+    while True:
+        registered = catalog.by_path(entries, root)
+        on_disk = (root / ".git").exists() and ((root / ".v8-project.json").is_file() or xml_folder_hint(root))
+        if registered or on_disk:
+            alias = registered["id"] if registered else available_project_id(entries, root)
+            title = (registered or {}).get("name") or alias
+            existing = registered or {"id": alias, "path": str(root)}
+        else:
+            if not title:
+                title = normalize("NFC", ask("Имя проекта", root.name, required=True))
+            alias = short_id(title)
+            if alias != title:
+                field("Имя для команд", "@" + alias)
+            existing = next((entry for entry in entries
+                             if catalog.key(entry["id"]) == catalog.key(alias)), None)
+            if existing is None:
+                return root, title, alias, False
+
+        section("Такой проект уже есть")
+        field("Проект", existing.get("name") or f"@{existing['id']}")
+        if existing.get("name"):
+            field("Имя для команд", "@" + existing["id"])
+        folder = Path(existing["path"])
+        field("Папка проекта", folder)
+        field("Выбранная база", db["name"])
+        if folder != root:
+            field("Указанный путь", root)
+        option(1, "Добавить базу в существующий проект")
+        option(2, "Изменить имя и создать отдельный проект")
+        option(0, "Отмена")
+        answer = ask("Выберите действие (Enter — отмена)")
+        while answer not in ("", "0", "1", "2"):
+            answer = ask("Введите 1, 2 или 0")
+        if answer == "1":
+            project = registered_root(existing)
+            return project, existing.get("name") or existing["id"], existing["id"], True
+        if answer in ("", "0"):
+            raise CancelSetup
+        reserved = {catalog.key(entry["id"]) for entry in entries}
+        reserved.add(catalog.key(existing["id"]))
+        proposed = unique_id(existing["id"], reserved)
+        title = normalize("NFC", ask("Новое имя проекта", proposed, required=True))
+        if registered or on_disk:
+            sibling = root.with_name(short_id(title))
+            root = wizard_destination(ask("Папка отдельного проекта", str(sibling), required=True))
+
+
+def database_id_prompt(entries: list[dict[str, Any]], default: str = "") -> str:
+    reserved = {catalog.key(name) for entry in entries
+                for name in (entry["id"], entry.get("name") or "", *entry.get("aliases", []))}
+    if default:
+        default = unique_id(default, reserved)
+    while True:
+        value = normalize("NFC", ask("Короткий id базы для команд", default, required=True))
+        if not re.fullmatch(r"[\w][\w.-]*", value) or value == "0":
+            print("Начните с буквы или цифры. Допустимы также _, точка и дефис. 0 — выход.")
+        elif catalog.key(value) in reserved:
+            print("Этот id, псевдоним или имя уже используется. Выберите другой id.")
+        else:
+            return value
+
+
+def extra_database(root: Path, project: dict[str, Any], db: dict[str, Any]) -> None:
+    entries = project["databases"]
+    for entry in entries:
+        if entry.get("path") and db.get("path"):
+            duplicate = configured_path(root, entry["path"]) == configured_path(root, db["path"])
+        else:
+            duplicate = (not entry.get("path") and not db.get("path")
+                         and catalog.key(address(root, entry)) == catalog.key(address(root, db)))
+        if duplicate:
+            raise SyncError(f"Эта база уже подключена с id {entry['id']}. Выберите её в пункте 7.")
+
+    sources = list(dict.fromkeys(item["configSrc"] for item in entries if item.get("configSrc")))
+    if len(sources) == 1 and (config_source(root, {"configSrc": sources[0]}) / CONFIGURATION).is_file():
+        source = sources[0]
+    else:
+        if sources:
+            field("Каталоги XML", ", ".join(sources))
+        source = ask_path(root, "Папка XML этого проекта", xml_folder_hint(root), CONFIGURATION)
+    proposed = db.get("ref") or (Path(db["path"]).name if db.get("path") else db["name"])
+    db.update(id=database_id_prompt(entries, short_id(proposed)), configSrc=source)
+    if any(catalog.key(db["name"]) == catalog.key(item.get("name") or item["id"]) for item in entries):
+        db["name"] = f"{db['name']} ({db['id']})"
+
+
+def attach_database(root: Path, alias: str, project: dict[str, Any], db: dict[str, Any],
+                    password: str, skills: Path | None) -> None:
+    updated = {**project, "databases": [*project["databases"], db]}
+    if not project["databases"] and not project.get("default"):
+        updated["default"] = db["id"]
+    ui_line("Добавится подключение в локальный .v8-project.json. У базы будет свой снимок и точка сверки.")
+    ui_line("Общие XML, коммиты и выбор базы по умолчанию сохранятся.")
+    if not ask_yes("Добавить базу в этот проект"):
+        raise CancelSetup
+    with local_catalog().edit() as data:
+        catalog.register(data["projects"], alias, root)
+        save_project(root, project, updated, login=(db, password) if password else None)
+    heading("База добавлена")
+    field("Проект", f"@{alias}")
+    field("Новая база", db["id"])
+    ui_line("Для первой сверки init прочитает конфигурацию 1С в отдельный снимок и сравнит с Git и XML.")
+    if not ask_yes("Сверить новую базу сейчас"):
+        ui_line("Для первой сверки выберите 2 — init.")
+        return
+    try:
+        with sync_operation(root):
+            if read_project(root) != updated:
+                raise SyncError("Параметры подключения изменились. Проверьте их перед сверкой.")
+            selected = select_database(root, updated, db["id"])
+            args = argparse.Namespace(skills_dir=skills, dump_dir=None, json=False)
+            if init_command(root, selected, args, brief=True):
+                ui_line("Точка сверки пока не установлена. Для полного списка отличий выберите 2 — init.")
+                ui_line("Если это другая конфигурация, создайте отдельный проект.")
+    except (AppError, OSError, UnicodeError) as error:
+        ui_line(f"Подключение сохранено. Сверка не завершена: {error}", style="1;33")
+        ui_line("Проверьте параметры в пункте 9 и повторите 2 — init.")
+
+
+def new_project(skills: Path | None) -> tuple[Path, str]:
     db = select_source()
     section("2 из 3  ·  Папка проекта и вход в 1С")
-    ui_line("Укажите отдельную папку для проекта, например ~/Проекты/ZUP.")
-    raw = unquote_path(ask("Папка нового проекта", required=True))
-    destination = Path(raw).expanduser()
-    if destination.is_symlink():
-        raise SyncError("Для проекта нужна обычная папка. Проверьте ссылку.")
-    root = configured_path(Path.cwd(), raw)
+    root, title, alias, attach = choose_destination(db)
     entries = local_catalog().read()["projects"]
-    if catalog.by_path(entries, root):
-        raise SyncError("Этот путь уже зарегистрирован. Выберите другую папку или проверьте каталог проектов.")
     if any(root in Path(entry["path"]).parents for entry in entries):
         raise SyncError("Внутри уже есть подключённый проект. Укажите отдельную папку.")
     if db.get("path") and root in Path(db["path"]).resolve().parents:
         raise SyncError("Папка проекта содержит выбранную базу 1С. Укажите отдельную папку.")
-    expected = confirm_project_folder(root)
-    alias = available_project_id(entries, root)
-    db.update(id=alias, configSrc="src/cf")
+    project = project_settings(root) if attach else {}
+    if attach:
+        extra_database(root, project, db)
+    else:
+        expected = confirm_project_folder(root)
+        db.update(id=alias, configSrc="src/cf")
     if any(char in str(db.get(key, "")) for key in ("server", "ref") for char in '";\r\n'):
         raise SyncError("Введите адрес сервера и имя базы в отдельных полях без строки подключения.")
-    skill_script("db-dump-xml", skills)
+    if not attach:
+        skill_script("db-dump-xml", skills)
+    if project.get("v8path"):
+        field("Платформа проекта", project["v8path"])
     platform_field(Path.cwd(), db, immediate=True)
     user = ask("Пользователь 1С (Enter — автоматически)")
     password = ""
@@ -3049,24 +3225,28 @@ def new_project(skills: Path | None) -> Path:
         db["user"] = user
         password = new_password(db)
         if password:
-            protect_platform_args(db)
-    selected = {**db, "v8path": db.get("v8path") or profile_option("v8path")}
+            protect_platform_args(db, project.get("v8path"))
+    selected = {**db, "v8path": db.get("v8path") or project.get("v8path") or profile_option("v8path")}
     connection_arguments(selected, root)
 
-    section("3 из 3  ·  Проверьте адрес перед выгрузкой")
+    section("3 из 3  ·  Проверьте проект и подключение")
     show_database(root, selected, draft=True)
-    field("Проект", root)
+    field("Папка проекта", root)
+    field("Вход в 1С", db.get("user") or "автоматически")
+    field("Имя проекта", f"{title}  ·  @{alias}" if title != alias else f"@{alias}")
+    if attach:
+        attach_database(root, alias, project, db, password, skills)
+        return root, db["id"]
+
     if expected:
         field("Очистка", f"Будет перенесено в резервную папку рядом с проектом: {len(expected)}")
     field("Git", "Ветка main, локальный коммит с XML, .gitignore, .gitattributes и AGENTS.md")
-    field("Вход в 1С", db.get("user") or "автоматически")
-    field("Имя проекта", f"@{alias}")
     ui_line("1С → файлы проекта. Будет прочитана основная конфигурация. Данные и расширения в проект не входят.")
     ui_line("Настройки подключения и служебный снимок останутся на этом компьютере.")
     if not ask_yes("Выгрузить XML и создать локальный проект"):
         raise CancelSetup
 
-    backup = create_repository(root, db, skills, password, expected)
+    backup = create_repository(root, db, skills, password, expected, title)
     print()
     heading("Проект создан")
     field("Каталог", root)
@@ -3075,7 +3255,7 @@ def new_project(skills: Path | None) -> Path:
     field("Точка сверки", git_head(root)[:12])
     ui_line("В GitHub Desktop выберите File → Add Local Repository и укажите папку проекта.")
     ui_line("Для OpenCode откройте эту же папку и введите opencode в терминале.")
-    return root
+    return root, db["id"]
 
 
 def pick_database(root: Path, project: dict[str, Any]) -> str | None:
@@ -3487,7 +3667,7 @@ def project_hub(skills: Path | None) -> tuple[Path, str | None] | None:
             print("Выберите проект явно, например 1, либо введите Б для поиска базы.")
             continue
         if value in ("н", "n", "h", "new"):
-            return new_project(skills), None
+            return new_project(skills)
         if value == "+":
             path = unquote_path(ask("Путь к Git-проекту с XML", required=True))
             return connect_project(Path(path)), None
@@ -3525,10 +3705,13 @@ def project_hub(skills: Path | None) -> tuple[Path, str | None] | None:
 def interactive_menu(parser: argparse.ArgumentParser, directory: str | None, skills: Path | None) -> int:
     store = local_catalog()
     root = project_argument(directory) if directory else None
+    active = None
     if root is None and (Path.cwd() / ".v8-project.json").is_file() and len(store.read()["projects"]) < 2:
         root = git_project(Path.cwd())
     if root is None and not store.read()["projects"]:
-        root = choose_project(skills)
+        first = choose_project(skills)
+        if first:
+            root, active = first
         if root is None and not store.read()["projects"]:
             return 0
     while True:
@@ -3538,8 +3721,6 @@ def interactive_menu(parser: argparse.ArgumentParser, directory: str | None, ski
                 if selection is None:
                     return 0
                 root, active = selection
-            else:
-                active = None
             if not project_menu(parser, root, skills, active):
                 return 0
         except CancelSetup:

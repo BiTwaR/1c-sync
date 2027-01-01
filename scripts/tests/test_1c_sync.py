@@ -803,6 +803,33 @@ part.mkdir(parents=True)
         self.assertEqual(len(sync["read_project"](self.target)["databases"]), 2)
         self.assertFalse(self.resulting_git("status", "--short"))
 
+    def test_first_sync_load_from_wizard_targets_new_copy_only(self):
+        self.start_project()
+        (self.copy / "Configuration.xml").write_bytes(b"<MD><Configuration old='1'/></MD>")
+        with self.skill.open("a", encoding="utf-8") as script:
+            script.write("""
+(destination / "ConfigDumpInfo.xml").unlink()
+copy = Path(arg("-InfoBasePath")) / "Configuration.xml"
+(destination / "Configuration.xml").write_bytes(copy.read_bytes())
+""")
+        loader = self.skills / "db-load-xml/scripts/db-load-xml.py"
+        loader.parent.mkdir(parents=True)
+        loader.write_text("""
+from pathlib import Path
+import sys
+args = sys.argv[1:]
+assert args[args.index("-Mode") + 1] == "Full" and "-UpdateDB" not in args
+config = Path(args[args.index("-ConfigDir") + 1]) / "Configuration.xml"
+base = Path(args[args.index("-InfoBasePath") + 1])
+(base / "Configuration.xml").write_bytes(config.read_bytes())
+""", encoding="utf-8")
+        result = self.wizard(*self.second, str(self.target), "1", "qa", "", "", "да", "да", "да qa")
+        self.assertIn("F7", result.stdout)
+        self.assertEqual((self.copy / "Configuration.xml").read_bytes(),
+                         (self.target / "src/cf/Configuration.xml").read_bytes())
+        self.assertFalse((self.file_base / "Configuration.xml").exists())
+        self.assertEqual(sync["database_state"](self.target, "qa")["commit"], self.head)
+        self.assertFalse(self.resulting_git("status", "--short"))
 
     def test_manual_file_path_and_empty_password(self):
         result = self.wizard(*self.manual(), "да")
@@ -2185,15 +2212,30 @@ shutil.copytree(base / 'configuration', output, dirs_exist_ok=True)
 """)
         self.write("skills/db-load-xml/scripts/db-load-xml.py", b"""
 from pathlib import Path
+import shutil
 import sys
 
 args = sys.argv[1:]
-assert args[args.index('-Mode') + 1] == 'Partial'
+mode = args[args.index('-Mode') + 1]
 assert args[args.index('-Format') + 1] == 'Hierarchical'
 assert '-UpdateDB' not in args
 base = Path(args[args.index('-InfoBasePath') + 1])
 source = Path(args[args.index('-ConfigDir') + 1])
 assert source.resolve() != Path('src/cf').resolve()
+if mode == 'Full':
+    assert '-ListFile' not in args and '-Files' not in args
+    assert (source / 'Configuration.xml').is_file()
+    with (base / 'calls').open('a') as log:
+        log.write('full-load\\n')
+    if (base / 'load-error').exists():
+        raise SystemExit(17)
+    shutil.rmtree(base / 'configuration')
+    shutil.copytree(source, base / 'configuration')
+    if (base / 'wrong-result').exists():
+        (base / 'configuration/Extra.xml').write_bytes(b'unexpected')
+    raise SystemExit(0)
+
+assert mode == 'Partial'
 payload = Path(args[args.index('-ListFile') + 1]).read_bytes()
 assert payload.startswith(b'\\xef\\xbb\\xbf')
 names = payload.decode('utf-8-sig').splitlines()
@@ -2228,6 +2270,105 @@ for name in names:
 
     def menu(self, *answers):
         return self.cli("menu", "--skills-dir", "skills", answers=("test", *answers, "0"))
+
+    def prepare_first_sync(self):
+        self.state_path.unlink()
+        self.write("base/configuration/OnlyIn1C.xml", b"local")
+        self.write("src/cf/OnlyInGit.xml", b"committed")
+        return self.commit_object_change()
+
+    def test_first_sync_loads_full_head_and_verifies_before_saving_only_selected_base(self):
+        head = self.prepare_first_sync()
+        sync["save_database_state"](self.root, "other", {"commit": self.first, "custom": 42})
+        self.enable_incremental()
+        result = self.menu("2", "да", "да test")
+        self.assertNotIn("Ошибка:", result.stderr)
+        self.assertIn("Добавлены:\n  OnlyInGit.xml", result.stdout)
+        self.assertIn("Удалены:\n  OnlyIn1C.xml", result.stdout)
+        self.assertIn("да test", result.stdout)
+        self.assertIn(head, result.stdout)
+        self.assertIn("F7", result.stdout)
+        self.assertEqual(self.calls(), ["Full", "getChanges", "full-load", "Full"])
+        self.assertEqual(sync["tree_files"](self.root / "base/configuration"),
+                         sync["tree_files"](self.root / "src/cf"))
+        self.assertFalse(self.git("status", "--short", "--", "src/cf"))
+        self.assertEqual(sync["database_state"](self.root, "test")["commit"], head)
+        self.assertEqual(sync["database_state"](self.root, "other"), {"commit": self.first, "custom": 42})
+        self.assertEqual(json.loads(self.command("plan", "--json").stdout)["count"], 0)
+
+    def test_first_sync_requires_explicit_id_and_stays_read_only_outside_menu(self):
+        self.prepare_first_sync()
+        for answer in ("", "да", "да other"):
+            preview = self.menu("init", "да", answer)
+            self.assertIn("Запись отменена", preview.stdout)
+        self.command("init", "--full", code=1)
+        result = json.loads(self.command("init", "--json", code=1).stdout)
+        self.assertFalse(result["matched"])
+        self.command("init", "--dump-dir", "base/configuration", code=1)
+        self.assertEqual(self.calls(), ["dump"] * 5)
+        self.assertFalse(self.state_path.exists())
+        self.assertTrue((self.root / "base/configuration/OnlyIn1C.xml").exists())
+
+    def test_init_has_no_full_load_for_matches_existing_points_or_dirty_config(self):
+        self.state_path.unlink()
+        self.assertNotIn("Для записи введите", self.menu("2", "да").stdout)
+        saved = self.state_path.read_bytes()
+        self.commit_object_change()
+        self.assertNotIn("Для записи введите", self.menu("2", "да").stdout)
+        self.assertEqual(self.state_path.read_bytes(), saved)
+        self.state_path.unlink()
+        self.write("src/cf/Local.bsl", b"unfinished")
+        dirty = self.menu("2", "да")
+        self.assertIn("Local.bsl", dirty.stderr)
+        self.assertNotIn("Для записи введите", dirty.stdout)
+        self.assertEqual(self.calls(), ["dump"] * 3)
+        self.assertFalse(self.state_path.exists())
+
+    def test_first_sync_blocks_database_drift_before_full_load(self):
+        self.prepare_first_sync()
+        self.enable_incremental()
+        self.write("base/drift", b"")
+        error = self.menu("2", "да", "да test")
+        self.assertIn("изменилась", error.stderr)
+        self.assertEqual(self.calls(), ["Full", "getChanges"])
+        self.assertFalse(self.state_path.exists())
+
+    def test_first_sync_rechecks_project_and_branch_even_when_commit_stays_the_same(self):
+        self.prepare_first_sync()
+        args = sync["build_parser"]().parse_args(["init", "test", "--skills-dir", str(self.root / "skills")])
+        args.interactive = True
+        args.project_snapshot = self.project
+        db = sync["select_database"](self.root, self.project, "test")
+
+        def switch_branch(_):
+            self.git("switch", "-qc", "another")
+            return "да test"
+
+        def change_connection(_):
+            changed = {**self.project, "v8path": "different-platform"}
+            self.write(".v8-project.json", json.dumps(changed).encode())
+            return "да test"
+
+        for confirm, reason in ((switch_branch, "Ветка"), (change_connection, "Настройки")):
+            with patch.dict(sync["init_command"].__globals__, prompt=confirm), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(sync["SyncError"], reason):
+                    sync["init_command"](self.root, db, args)
+        self.assertEqual(self.calls(), ["dump", "dump"])
+        self.assertFalse(self.state_path.exists())
+
+    def test_first_sync_requires_successful_loader_and_matching_full_export(self):
+        self.prepare_first_sync()
+        self.write("base/load-error", b"")
+        failed = self.menu("2", "да", "да test")
+        self.assertIn("db-load-xml", failed.stderr)
+        self.assertEqual(self.calls(), ["dump", "dump", "full-load"])
+        self.assertFalse(self.state_path.exists())
+        (self.root / "base/load-error").unlink()
+        self.write("base/wrong-result", b"")
+        mismatch = self.menu("2", "да", "да test")
+        self.assertIn("Extra.xml", mismatch.stdout)
+        self.assertEqual(self.calls()[-4:], ["dump", "dump", "full-load", "dump"])
+        self.assertFalse(self.state_path.exists())
 
     def enable_incremental(self):
         """Синтетический Конфигуратор меняет только затронутые файлы в папке выгрузки."""

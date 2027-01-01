@@ -903,12 +903,22 @@ def save_sync_point(root: Path, database_id: str, head: str, branch: str, locati
     })
 
 
+def show_init_difference(diff: dict[str, list[str]], brief: bool) -> None:
+    if brief:
+        print(f"  Добавлено: {len(diff['added'])}, изменено: {len(diff['modified'])}, "
+              f"удалено: {len(diff['deleted'])}.")
+        for entry in islice((path for files in diff.values() for path in files), 3):
+            print(f"    {entry}")
+    else:
+        print_tree_difference(diff)
+
+
 def init_command(root: Path, database: dict[str, Any], args: argparse.Namespace, *, brief: bool = False) -> int:
     head = git_head(root)
     db_id = database["id"]
     location = target(root, database)
     source = location["configSrc"]
-    read_state(root)
+    first_sync = database_state(root, db_id) is None
     snapshot = committed_config(root, head, source)
     if not (root / source).is_dir():
         raise SyncError(f"Не найден рабочий каталог {source}.")
@@ -924,6 +934,10 @@ def init_command(root: Path, database: dict[str, Any], args: argparse.Namespace,
     if git_head(root) != head:
         raise SyncError("HEAD изменился во время проверки. Повторите init.")
     matched = not any(any(diff.values()) for diff in differences.values())
+    if (first_sync and getattr(args, "interactive", False) and not args.dump_dir and not args.json
+            and any(differences["HEAD"].values())):
+        plan = {"database": db_id, "head": head, "branch": branch, "base": None, **location}
+        return initial_load(root, database, args, plan, snapshot, dump, differences["HEAD"], brief)
     if matched:
         save_sync_point(root, db_id, head, branch, location)
     if args.json:
@@ -934,13 +948,7 @@ def init_command(root: Path, database: dict[str, Any], args: argparse.Namespace,
         for name, diff in differences.items():
             if any(diff.values()):
                 print(f"Расхождения выгрузки относительно {name}:")
-                if brief:
-                    print(f"  Добавлено: {len(diff['added'])}, изменено: {len(diff['modified'])}, "
-                          f"удалено: {len(diff['deleted'])}.")
-                    for entry in islice((path for files in diff.values() for path in files), 3):
-                        print(f"    {entry}")
-                else:
-                    print_tree_difference(diff)
+                show_init_difference(diff, brief)
         print("Состояние синхронизации не изменено.")
     return 0 if matched else 1
 
@@ -1727,14 +1735,59 @@ def prepare_merge(root: Path, database: dict[str, Any], staging: Path,
     return merge
 
 
+def stage_config(folder: Path, snapshot: dict[str, bytes]) -> Path:
+    """Навык может менять файлы, поэтому загружаем XML из коммита во временной папке."""
+    staging = folder / "config"
+    for name, data in snapshot.items():
+        path = staging / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return staging
+
+
+def initial_load(root: Path, database: dict[str, Any], args: argparse.Namespace, plan: dict[str, Any],
+                 head: dict[str, bytes], preview: dict[str, bytes], diff: dict[str, list[str]], brief: bool) -> int:
+    validate_export(head)
+    clean_config_paths(root, plan, head)
+    check_exchange_target(root, database, args, plan)
+    heading("Первая сверка · Git → тестовая база 1С")
+    print("Расхождения выгрузки с Git. Изменения в 1С при полной загрузке:")
+    # Для init выгрузка сравнивается с HEAD. Для записи направление обратное.
+    show_init_difference({"added": diff["deleted"], "modified": diff["modified"], "deleted": diff["added"]}, brief)
+    ui_line("Продолжайте только для тестовой базы с резервной копией. "
+            "Все доработки, которые есть только в 1С, будут потеряны.", style="1;33")
+    ui_line("Обновление конфигурации БД выполняется вручную после успешной сверки.")
+    effect = "Полностью заменить основную конфигурацию тестовой базы версией из Git"
+    if not ask_exchange(root, database, plan, effect):
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="1c-sync-load-") as temporary:
+        staging = stage_config(Path(temporary), head)
+        recheck_exchange(root, database, args, plan, preview)
+        clean_config_paths(root, plan, head)
+        check_exchange_target(root, database, args, plan)
+        (snapshot_folder(root, database) / "verified.sha256").unlink(missing_ok=True)
+        run_database_skill(root, database, args.skills_dir, "db-load-xml", [
+            "-ConfigDir", str(staging), "-Mode", "Full", "-Format", "Hierarchical",
+        ])
+
+    print("Проверяю основную конфигурацию после полной загрузки…")
+    result = checked_dump(root, database, args.skills_dir, full=True)
+    differences = compare_trees(head, result)
+    if any(differences.values()):
+        return load_mismatch(plan, differences, args, after_load=True)
+    clean_config_paths(root, plan, head)
+    check_exchange_target(root, database, args, plan)
+    save_sync_point(root, database["id"], plan["head"], plan["branch"], target(root, database))
+    print(f"Основная конфигурация совпадает с Git. Сохранена точка сверки {plan['head']}.")
+    print("Откройте тестовую базу в Конфигураторе и обновите конфигурацию БД вручную (F7).")
+    return 0
+
+
 def apply_load(root: Path, plan: dict[str, Any], head: dict[str, bytes], database: dict[str, Any],
                args: argparse.Namespace, load_list: bytes | None) -> None:
     with tempfile.TemporaryDirectory(prefix="1c-sync-load-") as temporary:
-        staging = Path(temporary) / "config"
-        for name, data in head.items():
-            path = staging / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+        staging = stage_config(Path(temporary), head)
         merge = plan["merge"]
         if merge:
             execute_merge = prepare_merge(root, database, staging, args.skills_dir)
@@ -3188,7 +3241,8 @@ def attach_database(root: Path, alias: str, project: dict[str, Any], db: dict[st
             if read_project(root) != updated:
                 raise SyncError("Параметры подключения изменились. Проверьте их перед сверкой.")
             selected = select_database(root, updated, db["id"])
-            args = argparse.Namespace(skills_dir=skills, dump_dir=None, json=False)
+            args = argparse.Namespace(skills_dir=skills, dump_dir=None, json=False,
+                                      interactive=True, project_snapshot=updated)
             if init_command(root, selected, args, brief=True):
                 ui_line("Точка сверки пока не установлена. Для полного списка отличий выберите 2 — init.")
                 ui_line("Если это другая конфигурация, создайте отдельный проект.")
@@ -3465,9 +3519,7 @@ def tools_menu(root: Path | None = None, database: dict[str, Any] | None = None,
             return
 
 
-def confirm_exchange(root: Path, database: dict[str, Any], args: argparse.Namespace,
-                     plan: dict[str, Any], preview: dict[str, bytes], effect: str) -> bool:
-    """Применять только просмотренный набор изменений к показанной базе."""
+def ask_exchange(root: Path, database: dict[str, Any], plan: dict[str, Any], effect: str) -> bool:
     heading("Подтверждение записи")
     ui_line(effect + ".", style="1;33")
     print()
@@ -3479,20 +3531,32 @@ def confirm_exchange(root: Path, database: dict[str, Any], args: argparse.Namesp
         print("Запись отменена.")
         return False
     print("Повторная проверка перед записью…")
+    return True
+
+
+def confirm_exchange(root: Path, database: dict[str, Any], args: argparse.Namespace,
+                     plan: dict[str, Any], preview: dict[str, bytes], effect: str) -> bool:
+    if not ask_exchange(root, database, plan, effect):
+        return False
     recheck_exchange(root, database, args, plan, preview)
     return True
 
 
-def recheck_exchange(root: Path, database: dict[str, Any], args: argparse.Namespace,
-                     plan: dict[str, Any], preview: dict[str, bytes]) -> None:
+def check_exchange_target(root: Path, database: dict[str, Any], args: argparse.Namespace,
+                          plan: dict[str, Any]) -> None:
     if read_project(root) != args.project_snapshot or target(root, database) != {
             key: plan[key] for key in ("configSrc", "infobase")}:
         raise SyncError("Настройки изменились. Проверьте проект и заново выберите базу.")
     state = database_state(root, database["id"])
-    if not state or state["commit"] != plan["base"]:
+    if (state["commit"] if state else None) != plan["base"]:
         raise SyncError("Точка синхронизации изменилась. Повторите просмотр.")
     if git_head(root) != plan["head"] or git_branch(root) != plan["branch"]:
         raise SyncError("Ветка или коммит изменились. Повторите просмотр.")
+
+
+def recheck_exchange(root: Path, database: dict[str, Any], args: argparse.Namespace,
+                     plan: dict[str, Any], preview: dict[str, bytes]) -> None:
+    check_exchange_target(root, database, args, plan)
     verify_preview(root, database, args.skills_dir, preview)
     if read_project(root) != args.project_snapshot:
         raise SyncError("Настройки изменились при проверке. Выберите базу заново.")
@@ -3519,7 +3583,9 @@ def menu_operation(root: Path, database: dict[str, Any], project: dict[str, Any]
         if read_project(root) != project:
             raise SyncError("Настройки изменились. Заново выберите базу.")
         result = COMMANDS[command](root, database, args)
-    if result == 1:
+    if result == 1 and command == "init" and database_state(root, database["id"]) is None:
+        print("Проверьте адрес базы, ветку и отличия. Для повторной сверки выберите 2 (init).")
+    elif result == 1:
         print("Проверьте адрес базы, ветку и точку сверки. Для сравнения с 1С выберите 4 (compare).")
     elif command == "init":
         print("Далее проверьте состояние (1) и посмотрите план (3).")
@@ -3882,6 +3948,8 @@ GUIDE = """Первый запуск
   Для готового Git-проекта выберите его папку. Проверьте адрес и папку XML.
   status показывает состояние Git. init сверяет три версии и сохраняет точку
   отсчёта для выбранной базы только при совпадении.
+  При первой сверке (2) можно загрузить всю конфигурацию из Git в тестовую базу.
+  Обновите конфигурацию БД вручную после успешной загрузки (F7).
 
 Если правили исходники в Git
   Сделайте коммит → plan → load. Проверьте файлы, удаления и адрес базы.
@@ -3900,7 +3968,8 @@ DETAILS = {
     "menu": "Н — создать проект из базы 1С, Б — поиск баз. 11 — запуск скрипта, 12 — смена проекта.",
     "bases": "Выберите id из списка для status или откройте menu, чтобы добавить базу.",
     "status": "Работает без запуска 1С. При первом запуске перейдите к init. Если есть изменения в Git, откройте plan.",
-    "init": "Начните с тестовой копии. При совпадении сохранится .sync/state.json. Далее выполните status и plan.",
+    "init": "В меню при первом расхождении можно загрузить конфигурацию Git в тестовую базу. "
+            "После совпадения выполните status и plan.",
     "plan": "Сравнивает сохранённый коммит с HEAD. Если правили также в 1С, выполните compare.",
     "load": "Сначала выполните plan. Без --apply команда читает базу и показывает состав загрузки. "
             "С --apply меняет основную конфигурацию и сверяет результат. Обновление БД выполняется отдельно.",
